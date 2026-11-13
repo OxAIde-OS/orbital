@@ -1625,6 +1625,21 @@ impl OrbitalScheme {
         self.compositor.display_event_handle()
     }
 
+    /// inputd handed the VT to a new display: draw there from now on.
+    pub(crate) fn handoff(&mut self, display: std::fs::File) -> std::io::Result<()> {
+        let handle = graphics_ipc::DrmHandle::from_file(display)?;
+        self.compositor.handoff(handle)?;
+        let screen_event = ScreenEvent {
+            width: self.compositor.screen_rect().width() as u32,
+            height: self.compositor.screen_rect().height() as u32,
+        }
+        .to_event();
+        for (_window_id, window) in self.windows.iter_mut() {
+            window.event(screen_event);
+        }
+        Ok(())
+    }
+
     pub(crate) fn handle_display_event(&mut self) {
         let old_scale = self.compositor.factored_scale();
 

@@ -151,7 +151,9 @@ impl Orbital {
 
         login_cmd.spawn()?;
 
-        let mut event_iter = event_queue.map(|e| e.map(|e| e.user_data));
+        let mut display_fd = self.handler.display_event_handle().as_raw_fd() as usize;
+        let mut event_iter =
+            std::iter::from_fn(|| Some(event_queue.next_event())).map(|e| e.map(|e| e.user_data));
         let mut fake_input_event = None; // TODO: a hack
         let mut request_buf = Vec::with_capacity(16);
 
@@ -266,7 +268,27 @@ impl Orbital {
 
                                 self.handler.handle_input(events);
                             }
-                            ConsumerHandleEvent::Handoff => {}
+                            ConsumerHandleEvent::Handoff => {
+                                // A new display took over this VT (e.g. a native GPU
+                                // driver replacing the boot framebuffer): move to it.
+                                match self.input.open_display() {
+                                    Ok(display) => {
+                                        let _ = event_queue.unsubscribe(display_fd);
+                                        match self.handler.handoff(display) {
+                                            Ok(()) => log::info!("orbital: handed off to a new display"),
+                                            Err(err) => error!("orbital: handoff failed: {err}"),
+                                        }
+                                        display_fd =
+                                            self.handler.display_event_handle().as_raw_fd() as usize;
+                                        event_queue.subscribe(
+                                            display_fd,
+                                            Source::DisplayHandle,
+                                            event::EventFlags::READ,
+                                        )?;
+                                    }
+                                    Err(err) => error!("orbital: handoff: no display: {err}"),
+                                }
+                            }
                         }
                     }
                     self.handle_after()?;

@@ -74,6 +74,26 @@ impl Compositor {
         })
     }
 
+    /// Move to a new display (inputd handoff, e.g. from the boot framebuffer
+    /// to a native driver): rebuild the display set on it and redraw all.
+    pub fn handoff(&mut self, display_handle: DrmHandle) -> io::Result<()> {
+        let displays = Displays::new(display_handle)?;
+        if displays.displays.is_empty() {
+            return Err(io::Error::other("no connected display after handoff"));
+        }
+        self.redraws = displays.displays.iter().map(|d| d.screen_rect()).collect();
+        self.hw_cursor = displays.supports_hw_cursor();
+        self.scale = 1;
+        self.factored_scale = 160;
+        for display in displays.displays() {
+            self.scale = cmp::max(self.scale, display.scale());
+            self.factored_scale = cmp::max(self.factored_scale, display.factored_scale());
+        }
+        self.cursor_display = None;
+        self.displays = displays;
+        Ok(())
+    }
+
     pub fn displays(&self) -> &[Display] {
         &self.displays.displays
     }
