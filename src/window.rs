@@ -6,7 +6,7 @@ use crate::{
 };
 use orbclient::{
     Color, Event, Renderer, WindowFlag, WindowFlags,
-    image::{Image, ImageAligned},
+    image::{Image, ImageAligned, ImageRoiMut},
     rect::{Rect, RectAlignment, RectEdge},
 };
 use orbfont::Font;
@@ -20,6 +20,44 @@ use crate::config::Config;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowId(pub usize);
+
+/// Where window decorations are drawn: the display (CPU compositing) or an
+/// image of the title bar alone (GPU compositing uploads it as a texture).
+pub trait Canvas {
+    fn rect(&mut self, rect: &Rect, color: Color);
+    fn roi_mut(&mut self, rect: &Rect) -> ImageRoiMut<'_>;
+}
+
+impl Canvas for Display {
+    fn rect(&mut self, rect: &Rect, color: Color) {
+        Display::rect(self, rect, color)
+    }
+    fn roi_mut(&mut self, rect: &Rect) -> ImageRoiMut<'_> {
+        Display::roi_mut(self, rect)
+    }
+}
+
+/// An image standing for the screen area that starts at (x, y).
+struct OffsetCanvas<'a> {
+    image: &'a mut Image,
+    x: i32,
+    y: i32,
+}
+
+impl Canvas for OffsetCanvas<'_> {
+    fn rect(&mut self, rect: &Rect, color: Color) {
+        self.image.rect(
+            rect.left() - self.x,
+            rect.top() - self.y,
+            rect.width(),
+            rect.height(),
+            color,
+        );
+    }
+    fn roi_mut(&mut self, rect: &Rect) -> ImageRoiMut<'_> {
+        self.image.roi_mut(&rect.translate(-self.x, -self.y))
+    }
+}
 
 pub struct Window {
     pub x: i32,
@@ -49,6 +87,11 @@ pub struct Window {
     pub mouse_grab: bool,
     pub mouse_relative: bool,
     pub maps: usize,
+    /// GPU compositing: what changed in the image since it was last
+    /// uploaded (image coordinates), and the cached title bar.
+    gpu_dirty: Option<Rect>,
+    gpu_chrome: Image,
+    gpu_chrome_key: Option<(bool, String, u32, u32)>,
 
     config: Rc<Config>,
 }
@@ -91,6 +134,9 @@ impl Window {
             mouse_grab: false,
             mouse_relative: false,
             maps: 0,
+            gpu_dirty: Some(Rect::new(0, 0, w, h)),
+            gpu_chrome: Image::new(0, 0),
+            gpu_chrome_key: None,
             config,
         }
     }
@@ -195,7 +241,7 @@ impl Window {
 
     pub fn draw_title(
         &self,
-        display: &mut Display,
+        display: &mut impl Canvas,
         rect: &Rect,
         focused: bool,
         window_max: &Image,
@@ -315,8 +361,90 @@ impl Window {
         }
     }
 
+    /// GPU compositing counterpart of draw_title + draw: the title bar (drawn
+    /// by the CPU into an image when it changes) and the contents, uploaded
+    /// where they changed. (ox, oy) is the output's screen origin.
+    pub fn draw_gpu(
+        &mut self,
+        gpu: &mut crate::gpu::Gpu,
+        id: WindowId,
+        focused: bool,
+        (ox, oy): (i32, i32),
+        window_max: &Image,
+        window_close: &Image,
+    ) {
+        if self.hidden {
+            return;
+        }
+        let title_rect = self.title_rect();
+        if !title_rect.is_empty() {
+            let key = (focused, self.title.clone(), title_rect.width(), self.scale);
+            let changed = self.gpu_chrome_key.as_ref() != Some(&key)
+                || !gpu.has_image(crate::gpu::Key::Chrome(id.0));
+            if changed {
+                let mut image = Image::new(title_rect.width(), title_rect.height());
+                let mut canvas = OffsetCanvas {
+                    image: &mut image,
+                    x: title_rect.left(),
+                    y: title_rect.top(),
+                };
+                self.draw_title(&mut canvas, &title_rect, focused, window_max, window_close);
+                self.gpu_chrome = image;
+                self.gpu_chrome_key = Some(key);
+            }
+            gpu.image(
+                crate::gpu::Key::Chrome(id.0),
+                self.gpu_chrome.data(),
+                self.gpu_chrome.width(),
+                self.gpu_chrome.height(),
+                changed,
+                &title_rect.translate(-ox, -oy),
+            );
+        }
+
+        let (iw, ih) = (self.image.width(), self.image.height());
+        // Window area the image does not cover (mid-resize): black, as draw().
+        if iw < self.w {
+            gpu.fill(
+                &Rect::new(self.x + iw as i32 - ox, self.y - oy, self.w - iw, self.h),
+                Color::BLACK,
+            );
+        }
+        if ih < self.h {
+            gpu.fill(
+                &Rect::new(self.x - ox, self.y + ih as i32 - oy, min(iw, self.w), self.h - ih),
+                Color::BLACK,
+            );
+        }
+        let (src, opaque) = if self.transparent {
+            (self.image_shadow.data(), false)
+        } else {
+            (self.image.data(), true)
+        };
+        let dirty = self.gpu_dirty.take();
+        gpu.window(
+            id.0,
+            src,
+            iw,
+            ih,
+            dirty,
+            &Rect::new(self.x - ox, self.y - oy, iw, ih),
+            opaque,
+        );
+    }
+
     /// Copies window public image into backbuffer to avoid flickering without V-Sync
     pub fn handle_window_sync(&mut self, damages: &Option<Vec<Rect>>) {
+        let damage = match damages {
+            Some(damages) => damages.iter().fold(None, |acc: Option<Rect>, d| {
+                Some(acc.map_or(*d, |a| a.container(d)))
+            }),
+            None => Some(Rect::new(0, 0, self.image.width(), self.image.height())),
+        };
+        if let Some(d) = damage {
+            self.gpu_dirty = Some(self.gpu_dirty.map_or(d, |g| g.container(&d)));
+        }
+
         // TODO: Avoid us having us to copy into backbuffer by introducing new flags:
         // - ORBITAL_DOUBLE_BUFFER: use bit flip between using image_shadow and image buffer.
         // - ORBITAL_LIVE_BUFFER: the window promised to us to directly use its image buffer.
@@ -516,6 +644,7 @@ impl Window {
 
         self.image = new_image;
         self.image_shadow = new_image_shadow;
+        self.gpu_dirty = Some(Rect::new(0, 0, w, h));
 
         // if window is resizing, caller must send resize event to avoid
         // this being conflicted with user manually resizing the window

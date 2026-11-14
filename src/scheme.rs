@@ -512,6 +512,7 @@ impl OrbitalScheme {
 
         self.order.remove_window(id);
 
+        self.compositor.forget_window(id.0);
         if let Some(window) = self.windows.remove(&id) {
             self.compositor.schedule(window.title_rect());
             self.compositor.schedule(window.rect());
@@ -629,6 +630,50 @@ impl OrbitalScheme {
                     self.compositor.schedule(rect);
                 }
             }
+        }
+
+        if self.compositor.gpu_active() {
+            let windows = &mut self.windows;
+            let order = &self.order;
+            let (max, max_unfocused) = (&self.window_max, &self.window_max_unfocused);
+            let (close, close_unfocused) = (&self.window_close, &self.window_close_unfocused);
+            let fps = self.fps_widget.get_rendered_osd();
+            self.compositor.redraw_gpu(self.config.background_color.into(), |gpu, origin| {
+                for (id, focused) in order.iter_back_to_front() {
+                    if let Some(window) = windows.get_mut(&id) {
+                        window.draw_gpu(
+                            gpu,
+                            id,
+                            focused,
+                            origin,
+                            if focused { max } else { max_unfocused },
+                            if focused { close } else { close_unfocused },
+                        );
+                    }
+                }
+                if let (Some(popup), Some(rect)) = (&popup, &popup_rect) {
+                    gpu.image(
+                        crate::gpu::Key::Popup,
+                        orbclient::Renderer::data(*popup),
+                        popup.width(),
+                        popup.height(),
+                        true,
+                        &rect.translate(-origin.0, -origin.1),
+                    );
+                }
+                if let Some((image, rect)) = fps {
+                    gpu.image(
+                        crate::gpu::Key::Fps,
+                        orbclient::Renderer::data(image),
+                        image.width(),
+                        image.height(),
+                        true,
+                        &rect.translate(-origin.0, -origin.1),
+                    );
+                }
+            });
+            self.fps_widget.end_measure();
+            return;
         }
 
         self.compositor.redraw(|display, rect| {

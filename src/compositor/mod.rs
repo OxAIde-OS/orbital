@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use std::{cmp, io};
 
+use drm::control::{Device as _, framebuffer};
 use graphics_ipc::DrmHandle;
 use log::{error, info};
 use orbclient::rect::Rect;
@@ -16,6 +17,12 @@ pub(crate) use self::display::{Display, SCALE_BASELINE};
 
 pub struct Compositor {
     displays: Displays,
+    /// GPU compositing (None: CPU compositing): the GPU, the framebuffer
+    /// each display scans out, and the screen buffers' dma-bufs.
+    gpu: Option<crate::gpu::Gpu>,
+    gpu_fbs: Vec<framebuffer::Handle>,
+    _gpu_bufs: Vec<std::os::fd::OwnedFd>,
+    gpu_cursor_changed: bool,
     scale: u32,
     factored_scale: u32,
 
@@ -55,8 +62,12 @@ impl Compositor {
             factored_scale = cmp::max(factored_scale, display.factored_scale());
         }
 
-        Ok(Compositor {
+        let mut compositor = Compositor {
             displays,
+            gpu: None,
+            gpu_fbs: Vec::new(),
+            _gpu_bufs: Vec::new(),
+            gpu_cursor_changed: true,
             scale,
             factored_scale,
 
@@ -71,7 +82,109 @@ impl Compositor {
             cursor_y: 0,
             cursor_hot_x: 0,
             cursor_hot_y: 0,
-        })
+        };
+        compositor.init_gpu();
+        Ok(compositor)
+    }
+
+    /// Switch to GPU compositing if this display can: Mesa with a hardware
+    /// driver on the render node, and a display that imports its buffers.
+    /// Any failure leaves CPU compositing in place.
+    fn init_gpu(&mut self) {
+        self.stop_gpu();
+        if self.displays.displays.len() != 1 {
+            info!("CPU compositing ({} displays; GPU compositing handles one)", self.displays.displays.len());
+            return;
+        }
+        let mut gpu = match crate::gpu::Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                info!("CPU compositing: {err}");
+                return;
+            }
+        };
+        let handle = &self.displays.display_handle;
+        let display = &mut self.displays.displays[0];
+        let screen = display.screen_rect();
+        let result = gpu.add_output(screen.width(), screen.height()).and_then(|(_, fd, pitch)| {
+            let fb = display
+                .scanout_dmabuf(handle, std::os::fd::AsFd::as_fd(&fd), pitch)
+                .map_err(|e| format!("display import: {e}"))?;
+            Ok((fb, fd))
+        });
+        match result {
+            Ok((fb, fd)) => {
+                info!("GPU compositing on {} ({}x{})", gpu.renderer, screen.width(), screen.height());
+                self.gpu = Some(gpu);
+                self.gpu_fbs = vec![fb];
+                self._gpu_bufs = vec![fd];
+                self.gpu_cursor_changed = true;
+                self.redraws = vec![screen];
+            }
+            Err(err) => info!("CPU compositing: {err}"),
+        }
+    }
+
+    fn stop_gpu(&mut self) {
+        if self.gpu.take().is_some() {
+            for display in self.displays.displays.iter_mut() {
+                if let Err(err) = display.scanout_cpu(&self.displays.display_handle) {
+                    error!("failed to return to CPU scanout: {err}");
+                }
+            }
+            for fb in self.gpu_fbs.drain(..) {
+                let _ = self.displays.display_handle.destroy_framebuffer(fb);
+            }
+            self._gpu_bufs.clear();
+        }
+    }
+
+    pub fn gpu_active(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// A window is gone: free its GPU textures.
+    pub fn forget_window(&mut self, id: usize) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.forget_window(id);
+        }
+    }
+
+    /// Draw a frame with the GPU if anything changed: `draw` adds the
+    /// windows and overlays on top of the background; the cursor follows.
+    pub fn redraw_gpu(&mut self, background: Color, draw: impl FnOnce(&mut crate::gpu::Gpu, (i32, i32))) {
+        let mut total: Option<Rect> = None;
+        for r in self.redraws.drain(..) {
+            if !r.is_empty() {
+                total = Some(total.map_or(r, |t| t.container(&r)));
+            }
+        }
+        // Hardware cursor upkeep (does nothing without one or without damage).
+        self.redraw_cursor(None);
+        let Some(total) = total else {
+            return;
+        };
+        let screen = self.displays.displays[0].screen_rect();
+        let origin = (screen.left(), screen.top());
+        let cursor_rect = self.cursor_rect();
+        let changed = std::mem::replace(&mut self.gpu_cursor_changed, false);
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        gpu.begin(0, background);
+        draw(gpu, origin);
+        if !self.hw_cursor {
+            gpu.image(
+                crate::gpu::Key::Cursor,
+                orbclient::Renderer::data(&*self.cursor),
+                self.cursor.width(),
+                self.cursor.height(),
+                changed,
+                &cursor_rect.translate(-origin.0, -origin.1),
+            );
+        }
+        gpu.end();
+        if let Err(err) = self.displays.displays[0].dirty_external(&self.displays.display_handle, self.gpu_fbs[0], total) {
+            error!("failed to flush the GPU frame: {err}");
+        }
     }
 
     /// Move to a new display (inputd handoff, e.g. from the boot framebuffer
@@ -90,7 +203,12 @@ impl Compositor {
             self.factored_scale = cmp::max(self.factored_scale, display.factored_scale());
         }
         self.cursor_display = None;
+        // The old display's framebuffers go with it.
+        self.gpu = None;
+        self.gpu_fbs.clear();
+        self._gpu_bufs.clear();
         self.displays = displays;
+        self.init_gpu();
         Ok(())
     }
 
@@ -159,6 +277,14 @@ impl Compositor {
             }
         };
 
+        if any_resized && self.gpu.is_some() {
+            // New size: new screen buffer (the display already switched to
+            // its resized CPU buffer).
+            self.gpu = None;
+            self.gpu_fbs.clear();
+            self._gpu_bufs.clear();
+            self.init_gpu();
+        }
         if any_resized {
             let mut max_scale = 1;
             let mut max_factored_scale = 160;
@@ -268,6 +394,9 @@ impl Compositor {
         self.cursor_y = y;
         self.cursor_hot_x = hot_x;
         self.cursor_hot_y = hot_y;
+        if !Arc::ptr_eq(&self.cursor, cursor) {
+            self.gpu_cursor_changed = true;
+        }
         self.cursor = cursor.clone();
 
         if !self.hw_cursor {

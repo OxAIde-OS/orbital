@@ -104,6 +104,28 @@ impl V2DisplayMap {
     }
 }
 
+/// A buffer from another device (a dma-buf), as the drm crate wants it.
+struct ExternalBuffer {
+    size: (u32, u32),
+    pitch: u32,
+    handle: drm::buffer::Handle,
+}
+
+impl drm::buffer::Buffer for ExternalBuffer {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn format(&self) -> DrmFourcc {
+        DrmFourcc::Xrgb8888
+    }
+    fn pitch(&self) -> u32 {
+        self.pitch
+    }
+    fn handle(&self) -> drm::buffer::Handle {
+        self.handle
+    }
+}
+
 struct CursorMap {
     buffer: DumbBuffer,
     mapping: DumbMapping<'static>,
@@ -357,6 +379,46 @@ impl Display {
             rect.width(),
             rect.height(),
         ))
+    }
+
+    /// Scan out a buffer rendered elsewhere: the GPU compositor's screen
+    /// buffer, a dma-buf from the render node, at this display's size.
+    pub(super) fn scanout_dmabuf(
+        &mut self,
+        display_handle: &DrmHandle,
+        fd: BorrowedFd<'_>,
+        pitch: u32,
+    ) -> io::Result<framebuffer::Handle> {
+        let size = self.map.buffer.buffer().size();
+        let handle = display_handle.prime_fd_to_buffer(fd)?;
+        let fb = display_handle.add_framebuffer(&ExternalBuffer { size, pitch, handle }, 24, 32)?;
+        let mode = display_handle.get_connector(self.map.connector, false)?.modes()[0];
+        display_handle.set_crtc(self.map.crtc, Some(fb), (0, 0), &[self.map.connector], Some(mode))?;
+        Ok(fb)
+    }
+
+    /// Back to the CPU-composited buffer (after GPU compositing stops).
+    pub(super) fn scanout_cpu(&mut self, display_handle: &DrmHandle) -> io::Result<()> {
+        let mode = display_handle.get_connector(self.map.connector, false)?.modes()[0];
+        display_handle.set_crtc(self.map.crtc, Some(self.map.fb), (0, 0), &[self.map.connector], Some(mode))
+    }
+
+    /// Tell the display what changed in an external framebuffer.
+    pub(super) fn dirty_external(
+        &self,
+        display_handle: &DrmHandle,
+        fb: framebuffer::Handle,
+        rect: Rect,
+    ) -> io::Result<()> {
+        let r = rect.intersection(&self.screen_rect());
+        if r.is_empty() {
+            return Ok(());
+        }
+        let (x1, y1) = ((r.left() - self.x) as u16, (r.top() - self.y) as u16);
+        let (x2, y2) = ((r.right() - self.x) as u16, (r.bottom() - self.y) as u16);
+        display_handle
+            .dirty_framebuffer(fb, &[ClipRect::new(x1, y1, x2, y2)])
+            .map(|_| ())
     }
 
     pub fn screen_rect(&self) -> Rect {
