@@ -23,6 +23,7 @@ pub struct Compositor {
     gpu_fbs: Vec<framebuffer::Handle>,
     _gpu_bufs: Vec<std::os::fd::OwnedFd>,
     gpu_cursor_changed: bool,
+    gpu_frames: u64,
     scale: u32,
     factored_scale: u32,
 
@@ -68,6 +69,7 @@ impl Compositor {
             gpu_fbs: Vec::new(),
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
+            gpu_frames: 0,
             scale,
             factored_scale,
 
@@ -114,7 +116,7 @@ impl Compositor {
         });
         match result {
             Ok((fb, fd)) => {
-                info!("GPU compositing on {} ({}x{})", gpu.renderer, screen.width(), screen.height());
+                info!("GPU compositing on {} ({}x{}), scanning out fb {:?}", gpu.renderer, screen.width(), screen.height(), fb);
                 self.gpu = Some(gpu);
                 self.gpu_fbs = vec![fb];
                 self._gpu_bufs = vec![fd];
@@ -182,7 +184,23 @@ impl Compositor {
             );
         }
         gpu.end();
-        if let Err(err) = self.displays.displays[0].dirty_external(&self.displays.display_handle, self.gpu_fbs[0], total) {
+        self.gpu_frames += 1;
+        let n = self.gpu_frames;
+        let probe = if n <= 5 || n % 100 == 0 {
+            let w = screen.width() as i32;
+            let h = screen.height() as i32;
+            Some((gpu.drawn, gpu.probe(w / 2, h / 2), gpu.probe(10, 10)))
+        } else {
+            None
+        };
+        let dirty = self.displays.displays[0].dirty_external(&self.displays.display_handle, self.gpu_fbs[0], total);
+        if let Some((drawn, (centre, err), (corner, _))) = probe {
+            info!(
+                "GPU frame {n}: redraw {}x{} at {},{}; {drawn} windows; centre {centre:#010x}, corner {corner:#010x}; GL error {err:#x}; dirty {:?}",
+                total.width(), total.height(), total.left(), total.top(), dirty.as_ref().map(|_| ())
+            );
+        }
+        if let Err(err) = dirty {
             error!("failed to flush the GPU frame: {err}");
         }
     }

@@ -47,6 +47,7 @@ impl V2DisplayMap {
             32,
         )?;
         let fb = display_handle.add_framebuffer(buffer.buffer(), 32, 32)?;
+        log::info!("CPU display buffer: fb {fb:?}");
 
         display_handle.set_crtc(crtc, Some(fb), (0, 0), &[connector], Some(mode))?;
 

@@ -139,6 +139,8 @@ fns!(Gl {
     glBlendFuncSeparate: fn(u32, u32, u32, u32);
     glFinish: fn();
     glGetString: fn(u32) -> *const u8;
+    glReadPixels: fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+    glGetError: fn() -> u32;
 });
 
 const VS: &str = "#version 300 es
@@ -207,6 +209,8 @@ pub struct Gpu {
     keyed: HashMap<Key, Tex>,
     current: usize,
     pub renderer: String,
+    /// Windows drawn in the current frame (diagnostics).
+    pub drawn: u32,
 }
 
 unsafe fn dlopen(name: &CStr) -> Ptr {
@@ -309,6 +313,7 @@ impl Gpu {
                 keyed: HashMap::new(),
                 current: 0,
                 renderer,
+                drawn: 0,
             })
         }
     }
@@ -381,6 +386,7 @@ impl Gpu {
 
     /// Start a frame on output `idx`, cleared to `bg`.
     pub fn begin(&mut self, idx: usize, bg: Color) {
+        self.drawn = 0;
         let o = &self.outputs[idx];
         let gl = &self.gl;
         self.current = idx;
@@ -483,6 +489,7 @@ impl Gpu {
         if w == 0 || h == 0 || data.len() < (w * h) as usize {
             return;
         }
+        self.drawn += 1;
         let mut tex = self.windows.remove(&id);
         Self::upload(&self.gl, &mut tex, data, w, h, dirty);
         self.windows.insert(id, tex.unwrap());
@@ -501,6 +508,17 @@ impl Gpu {
         self.keyed.insert(key, tex.unwrap());
         unsafe { (self.gl.glEnable)(GL_BLEND) };
         self.quad(dst, 0);
+    }
+
+    /// One pixel of the current frame (0xAARRGGBB) and the GL error state,
+    /// for diagnostics.
+    pub fn probe(&self, x: i32, y: i32) -> (u32, u32) {
+        let mut rgba = [0u8; 4];
+        unsafe {
+            (self.gl.glReadPixels)(x, y, 1, 1, 0x1908 /* GL_RGBA */, GL_UNSIGNED_BYTE, rgba.as_mut_ptr().cast());
+            let px = u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]]);
+            (px, (self.gl.glGetError)())
+        }
     }
 
     pub fn has_image(&self, key: Key) -> bool {
