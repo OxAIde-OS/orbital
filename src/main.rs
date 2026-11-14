@@ -20,15 +20,18 @@ mod window_order;
 /// Run orbital main event loop, starting a login command before entering the event loop.
 fn orbital() -> Result<(), String> {
     // Ignore possible errors while enabling logging
-    let _ = RedoxLogger::new()
-        .with_output(
-            OutputBuilder::stdout()
-                .with_filter(log::LevelFilter::Warn)
-                .with_ansi_escape_codes()
-                .build(),
-        )
-        .with_process_name("orbital".into())
-        .enable();
+    let mut logger = RedoxLogger::new().with_output(
+        OutputBuilder::stdout()
+            .with_filter(log::LevelFilter::Warn)
+            .with_ansi_escape_codes()
+            .build(),
+    );
+    // Info and up also to the logging scheme (/scheme/logging/gui/orbital),
+    // so logd sinks (e.g. netlogd) get them: which compositor runs, errors.
+    if let Ok(b) = OutputBuilder::in_redox_logging_scheme("gui", "orbital", "orbital.log") {
+        logger = logger.with_output(b.with_filter(log::LevelFilter::Info).flush_on_newline(true).build());
+    }
+    let _ = logger.with_process_name("orbital".into()).enable();
 
     let mut args = env::args().skip(1);
     let vt = env::var("VT").expect("`VT` environment variable not set");

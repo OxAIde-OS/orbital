@@ -3,7 +3,8 @@
 //!
 //! Mesa is loaded at run time (dlopen), so Orbital still starts and falls
 //! back to CPU compositing where there is no Mesa, no render node or no
-//! dma-buf support. Set ORBITAL_GPU=0 to force the CPU path.
+//! dma-buf support. ORBITAL_GPU=0 or a file /etc/orbital-gpu.disable force
+//! the CPU path.
 //!
 //! Window contents stay wherever the window's memory is; each window has a
 //! texture and only the rectangles the client reports as damaged are
@@ -224,6 +225,9 @@ impl Gpu {
     pub fn new() -> Result<Gpu, String> {
         if std::env::var("ORBITAL_GPU").as_deref() == Ok("0") {
             return Err("disabled by ORBITAL_GPU=0".into());
+        }
+        if std::path::Path::new("/etc/orbital-gpu.disable").exists() {
+            return Err("disabled by /etc/orbital-gpu.disable".into());
         }
         let render = unsafe { libc::open(c"/dev/dri/renderD128".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if render < 0 {
