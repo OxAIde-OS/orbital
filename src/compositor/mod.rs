@@ -24,6 +24,8 @@ pub struct Compositor {
     _gpu_bufs: Vec<std::os::fd::OwnedFd>,
     gpu_cursor_changed: bool,
     gpu_frames: u64,
+    /// Which of the two screen buffers is on the display.
+    gpu_front: usize,
     scale: u32,
     factored_scale: u32,
 
@@ -70,6 +72,7 @@ impl Compositor {
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
             gpu_frames: 0,
+            gpu_front: 0,
             scale,
             factored_scale,
 
@@ -105,26 +108,41 @@ impl Compositor {
                 return;
             }
         };
+        // Two screen buffers: each frame is drawn into the hidden one, which
+        // then replaces the shown one in one step (no half-drawn frames).
         let handle = &self.displays.display_handle;
         let display = &mut self.displays.displays[0];
         let screen = display.screen_rect();
-        let result = gpu.add_output(screen.width(), screen.height()).and_then(|(_, fd, pitch)| {
-            let fb = display
-                .scanout_dmabuf(handle, std::os::fd::AsFd::as_fd(&fd), pitch)
-                .map_err(|e| format!("display import: {e}"))?;
-            Ok((fb, fd))
-        });
-        match result {
-            Ok((fb, fd)) => {
-                info!("GPU compositing on {} ({}x{}), scanning out fb {:?}", gpu.renderer, screen.width(), screen.height(), fb);
-                self.gpu = Some(gpu);
-                self.gpu_fbs = vec![fb];
-                self._gpu_bufs = vec![fd];
-                self.gpu_cursor_changed = true;
-                self.redraws = vec![screen];
+        let mut fbs = Vec::new();
+        let mut bufs = Vec::new();
+        for _ in 0..2 {
+            let result = gpu.add_output(screen.width(), screen.height()).and_then(|(_, fd, pitch)| {
+                let fb = display
+                    .import_dmabuf(handle, std::os::fd::AsFd::as_fd(&fd), pitch)
+                    .map_err(|e| format!("display import: {e}"))?;
+                Ok((fb, fd))
+            });
+            match result {
+                Ok((fb, fd)) => {
+                    fbs.push(fb);
+                    bufs.push(fd);
+                }
+                Err(err) => {
+                    info!("CPU compositing: {err}");
+                    for fb in fbs {
+                        let _ = handle.destroy_framebuffer(fb);
+                    }
+                    return;
+                }
             }
-            Err(err) => info!("CPU compositing: {err}"),
         }
+        info!("GPU compositing on {} ({}x{}), double-buffered: fbs {:?}", gpu.renderer, screen.width(), screen.height(), fbs);
+        self.gpu = Some(gpu);
+        self.gpu_fbs = fbs;
+        self._gpu_bufs = bufs;
+        self.gpu_front = 1;
+        self.gpu_cursor_changed = true;
+        self.redraws = vec![screen];
     }
 
     fn stop_gpu(&mut self) {
@@ -171,7 +189,9 @@ impl Compositor {
         let cursor_rect = self.cursor_rect();
         let changed = std::mem::replace(&mut self.gpu_cursor_changed, false);
         let Some(gpu) = self.gpu.as_mut() else { return };
-        gpu.begin(0, background);
+        // Draw into the hidden buffer.
+        let back = 1 - self.gpu_front;
+        gpu.begin(back, background);
         draw(gpu, origin);
         if !self.hw_cursor {
             gpu.image(
@@ -193,15 +213,18 @@ impl Compositor {
         } else {
             None
         };
-        let dirty = self.displays.displays[0].dirty_external(&self.displays.display_handle, self.gpu_fbs[0], total);
+        let shown = self.displays.displays[0].show_fb(&self.displays.display_handle, self.gpu_fbs[back]);
+        if shown.is_ok() {
+            self.gpu_front = back;
+        }
         if let Some((drawn, (centre, err), (corner, _))) = probe {
             info!(
-                "GPU frame {n}: redraw {}x{} at {},{}; {drawn} windows; centre {centre:#010x}, corner {corner:#010x}; GL error {err:#x}; dirty {:?}",
-                total.width(), total.height(), total.left(), total.top(), dirty.as_ref().map(|_| ())
+                "GPU frame {n}: redraw {}x{} at {},{}; {drawn} windows; centre {centre:#010x}, corner {corner:#010x}; GL error {err:#x}; flip {:?}",
+                total.width(), total.height(), total.left(), total.top(), shown.as_ref().map(|_| ())
             );
         }
-        if let Err(err) = dirty {
-            error!("failed to flush the GPU frame: {err}");
+        if let Err(err) = shown {
+            error!("failed to show the GPU frame: {err}");
         }
     }
 
