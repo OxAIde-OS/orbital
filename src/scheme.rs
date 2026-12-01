@@ -1132,6 +1132,18 @@ impl OrbitalScheme {
             return;
         }
 
+        // Key tracing (touch /etc/orbital-keytrace): which window gets keys.
+        if event.pressed && std::path::Path::new("/etc/orbital-keytrace").exists() {
+            let target = self
+                .order
+                .focused()
+                .and_then(|id| self.windows.get(&id).map(|w| (id.0, w.title.clone())));
+            info!(
+                "key {:#x} char {:?} mods {:#x} -> focused window {:?}",
+                event.scancode, event.character, self.modifier_state, target
+            );
+        }
+
         // send non-Super key events to the front window
         if self.modifier_state & SUPER_MODIFIER == 0 {
             if let Some(id) = self.order.focused() {
