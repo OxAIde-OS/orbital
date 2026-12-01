@@ -368,66 +368,32 @@ impl SchemeSync for Orbital {
         &mut self,
         dirfd: usize,
         path: &str,
-        _flags: usize,
-        _fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        flags: usize,
+        fcntl_flags: u32,
+        ctx: &CallerCtx,
     ) -> syscall::Result<OpenResult> {
-        {
-            let Some(handle) = self.handles.get(&dirfd) else {
-                return Err(syscall::Error::new(EBADF));
-            };
-            if !matches!(handle, Handle::SchemeRoot) {
-                return Err(syscall::Error::new(EACCES));
+        let res = self.openat_impl(dirfd, path, flags, fcntl_flags, ctx);
+        if std::path::Path::new("/etc/orbital-keytrace").exists() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/orbital-open.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "openat dirfd {} path {:?} flags {:#x} from pid {} uid {} gid {} -> {:?}",
+                    dirfd,
+                    path,
+                    flags,
+                    ctx.pid,
+                    ctx.uid,
+                    ctx.gid,
+                    res.as_ref().map(|_| "ok").map_err(|e| e.to_string())
+                );
             }
         }
-
-        // FIXME remove once orbclient no longer depends on the DISPLAY env var
-        if let Some(display) = path.strip_prefix("99.") {
-            let display = display.parse().map_err(|_| syscall::Error::new(EINVAL))?;
-            if display >= self.handler.display_count() {
-                return Err(syscall::Error::new(EINVAL));
-            }
-
-            let new_id = self.next_id;
-            self.handles.insert(new_id, Handle::DisplaySize(display));
-            self.next_id += 1;
-            return Ok(OpenResult::ThisScheme {
-                number: new_id,
-                flags: NewFdFlags::empty(),
-            });
-        }
-
-        let mut parts = path.split('/');
-
-        let path_first_char = path.chars().nth(0).unwrap_or('\0');
-        let flags = if path_first_char.is_ascii_digit() || path_first_char == '-' {
-            // to handle case like `/scheme/orbital//` being assumed as one slash
-            ""
-        } else {
-            parts.next().unwrap_or("")
-        };
-
-        let x = parts.next().unwrap_or("").parse::<i32>().unwrap_or(0);
-        let y = parts.next().unwrap_or("").parse::<i32>().unwrap_or(0);
-        let width = parts.next().unwrap_or("").parse::<u32>().unwrap_or(0);
-        let height = parts.next().unwrap_or("").parse::<u32>().unwrap_or(0);
-
-        let mut title = parts.next().unwrap_or("").to_string();
-        for part in parts {
-            title.push('/');
-            title.push_str(part);
-        }
-
-        let id = self
-            .handler
-            .handle_window_new(x, y, width, height, flags, title)?;
-        let new_id = self.next_id;
-        self.handles.insert(new_id, Handle::Window(id));
-        self.next_id += 1;
-        Ok(OpenResult::ThisScheme {
-            number: new_id,
-            flags: NewFdFlags::empty(),
-        })
+        res
     }
     fn dup(&mut self, id: usize, buf: &[u8], _ctx: &CallerCtx) -> syscall::Result<OpenResult> {
         let Some(&Handle::Window(id) | &Handle::Clipboard(id)) = self.handles.get(&id) else {
@@ -761,5 +727,74 @@ impl Orbital {
 
         self.handler.redraw();
         Ok(())
+    }
+}
+
+impl Orbital {
+    fn openat_impl(
+        &mut self,
+
+        dirfd: usize,
+        path: &str,
+        _flags: usize,
+        _fcntl_flags: u32,
+        _ctx: &CallerCtx,
+    ) -> syscall::Result<OpenResult> {
+        {
+            let Some(handle) = self.handles.get(&dirfd) else {
+                return Err(syscall::Error::new(EBADF));
+            };
+            if !matches!(handle, Handle::SchemeRoot) {
+                return Err(syscall::Error::new(EACCES));
+            }
+        }
+
+        // FIXME remove once orbclient no longer depends on the DISPLAY env var
+        if let Some(display) = path.strip_prefix("99.") {
+            let display = display.parse().map_err(|_| syscall::Error::new(EINVAL))?;
+            if display >= self.handler.display_count() {
+                return Err(syscall::Error::new(EINVAL));
+            }
+
+            let new_id = self.next_id;
+            self.handles.insert(new_id, Handle::DisplaySize(display));
+            self.next_id += 1;
+            return Ok(OpenResult::ThisScheme {
+                number: new_id,
+                flags: NewFdFlags::empty(),
+            });
+        }
+
+        let mut parts = path.split('/');
+
+        let path_first_char = path.chars().nth(0).unwrap_or('\0');
+        let flags = if path_first_char.is_ascii_digit() || path_first_char == '-' {
+            // to handle case like `/scheme/orbital//` being assumed as one slash
+            ""
+        } else {
+            parts.next().unwrap_or("")
+        };
+
+        let x = parts.next().unwrap_or("").parse::<i32>().unwrap_or(0);
+        let y = parts.next().unwrap_or("").parse::<i32>().unwrap_or(0);
+        let width = parts.next().unwrap_or("").parse::<u32>().unwrap_or(0);
+        let height = parts.next().unwrap_or("").parse::<u32>().unwrap_or(0);
+
+        let mut title = parts.next().unwrap_or("").to_string();
+        for part in parts {
+            title.push('/');
+            title.push_str(part);
+        }
+
+        let id = self
+            .handler
+            .handle_window_new(x, y, width, height, flags, title)?;
+        let new_id = self.next_id;
+        self.handles.insert(new_id, Handle::Window(id));
+        self.next_id += 1;
+        Ok(OpenResult::ThisScheme {
+            number: new_id,
+            flags: NewFdFlags::empty(),
+        })
     }
 }
