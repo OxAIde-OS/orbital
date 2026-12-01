@@ -1138,10 +1138,20 @@ impl OrbitalScheme {
                 .order
                 .focused()
                 .and_then(|id| self.windows.get(&id).map(|w| (id.0, w.title.clone())));
-            info!(
+            let line = format!(
                 "key {:#x} char {:?} mods {:#x} -> focused window {:?}",
                 event.scancode, event.character, self.modifier_state, target
             );
+            info!("{}", line);
+            // also to a file that is easy to find
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/orbital-keytrace.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", line);
+            }
         }
 
         // send non-Super key events to the front window
