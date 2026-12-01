@@ -22,6 +22,7 @@ struct Mirror {
     /// (GPU output index, framebuffer) of the two buffers
     bufs: Vec<(usize, framebuffer::Handle)>,
     front: usize,
+    frames: u64,
 }
 
 pub struct Compositor {
@@ -174,7 +175,7 @@ impl Compositor {
                     bufs_keep.push(fd);
                 }
                 out.show(handle, crtc, bufs[1].1).map_err(|e| format!("show: {e}"))?;
-                Ok(Mirror { out: out.clone(), crtc, bufs, front: 1 })
+                Ok(Mirror { out: out.clone(), crtc, bufs, front: 1, frames: 0 })
             })();
             match built {
                 Ok(m) => {
@@ -291,8 +292,23 @@ impl Compositor {
                     true,
                     &cursor_rect.translate(-origin.0, -origin.1),
                 );
+                // A thin red frame marks the mirror image (what is on the external monitor).
+                let red = Color::rgba(255, 0, 0, 255);
+                for r in [
+                    Rect::new(0, 0, sw, 4),
+                    Rect::new(0, sh as i32 - 4, sw, 4),
+                    Rect::new(0, 0, 4, sh),
+                    Rect::new(sw as i32 - 4, 0, 4, sh),
+                ] {
+                    gpu.fill(&r, red);
+                }
                 gpu.end();
-                if let Err(err) = m.out.show(handle, m.crtc, fb) {
+                let shown = m.out.show(handle, m.crtc, fb);
+                m.frames += 1;
+                if m.frames <= 3 || m.frames % 200 == 0 {
+                    gnote!("mirror frame {}: out {} fb {:?} {}x{} -> {:?}", m.frames, idx, fb, sw, sh, shown.as_ref().map(|_| ()));
+                }
+                if let Err(err) = shown {
                     error!("failed to show the mirror frame: {err}");
                 } else {
                     m.front = mback;
