@@ -128,9 +128,28 @@ impl Orbital {
 
     /// Write a Packet to scheme I/O
     fn scheme_write(&self, response: Response) -> io::Result<()> {
-        self.scheme
-            .write_response(response, SignalBehavior::Restart)?;
-        Ok(())
+        match self
+            .scheme
+            .write_response(response, SignalBehavior::Restart)
+        {
+            Ok(_) => Ok(()),
+            // A client that went away (or whose handle is already gone) must
+            // not take the whole desktop down: the response has no reader.
+            Err(err)
+                if matches!(
+                    err.errno,
+                    syscall::ENODEV
+                        | syscall::EBADF
+                        | syscall::ENOENT
+                        | syscall::EPIPE
+                        | syscall::ESRCH
+                ) =>
+            {
+                log::warn!("orbital: dropped a response for a vanished client: {err}");
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Start the main loop
