@@ -474,7 +474,7 @@ impl OrbitalScheme {
     pub fn handle_window_unmap(&mut self, id: WindowId) -> Result<()> {
         let window = self.windows.get_mut(&id).ok_or(Error::new(EBADF))?;
         if window.maps > 0 {
-            window.maps -= 1;
+            window.mapping_released();
         } else {
             warn!("attempted unmap when there are no mappings");
         }

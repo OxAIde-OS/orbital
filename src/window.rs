@@ -87,6 +87,12 @@ pub struct Window {
     pub mouse_grab: bool,
     pub mouse_relative: bool,
     pub maps: usize,
+    /// Images replaced by a resize while a client still held a mapping of
+    /// them. The client keeps writing through the old mapping (Mesa's window
+    /// wrapper, orbclient); freeing them would let those writes land in memory
+    /// Orbital has reused (heap corruption, seen as Orbital dying when a
+    /// second window appeared next to the resized/maximized COSMIC window).
+    retired_images: Vec<(ImageAligned, ImageAligned)>,
     /// GPU compositing: what changed in the image since it was last
     /// uploaded (image coordinates), and the cached title bar.
     gpu_dirty: Option<Rect>,
@@ -134,6 +140,7 @@ impl Window {
             mouse_grab: false,
             mouse_relative: false,
             maps: 0,
+            retired_images: Vec::new(),
             gpu_dirty: Some(Rect::new(0, 0, w, h)),
             gpu_chrome: Image::new(0, 0),
             gpu_chrome_key: None,
@@ -621,6 +628,16 @@ impl Window {
         }
     }
 
+    /// Called when a client releases a mapping.
+    pub fn mapping_released(&mut self) {
+        if self.maps > 0 {
+            self.maps -= 1;
+        }
+        if self.maps == 0 {
+            self.retired_images.clear();
+        }
+    }
+
     pub fn set_size(&mut self, w: u32, h: u32) {
         if self.maps > 0 {
             log::warn!("resized while {} mapping(s) still held", self.maps);
@@ -642,8 +659,12 @@ impl Window {
                 .blit(&self.image_shadow.roi(&intersect));
         }
 
-        self.image = new_image;
-        self.image_shadow = new_image_shadow;
+        let old_image = std::mem::replace(&mut self.image, new_image);
+        let old_shadow = std::mem::replace(&mut self.image_shadow, new_image_shadow);
+        if self.maps > 0 {
+            // keep the memory alive until the last mapping is released
+            self.retired_images.push((old_image, old_shadow));
+        }
         self.gpu_dirty = Some(Rect::new(0, 0, w, h));
 
         // if window is resizing, caller must send resize event to avoid
