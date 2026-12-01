@@ -58,6 +58,16 @@ fn orbital() -> Result<(), String> {
     let orbital = Orbital::open_display(config)
         .map_err(|e| format!("could not open display, caused by: {}", e))?;
 
+    // Activate Orbital's own VT (inputd numbers consumers in open order, so
+    // the VT= from init may be a console's VT, and then neither keys nor the
+    // display would reach Orbital).
+    let own = orbital.own_vt().map(|v| v.to_string());
+    if let Some(own) = own.as_deref() {
+        if own != vt {
+            warn!("VT={vt} requested but this Orbital is VT {own}: activating {own}");
+        }
+    }
+    let vt = own.unwrap_or(vt);
     match Command::new("inputd").arg("-A").arg(&vt).status() {
         Ok(status) => {
             if !status.success() {

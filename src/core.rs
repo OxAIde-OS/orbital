@@ -116,6 +116,15 @@ fn octx<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> Result<T, E> {
 
 impl Orbital {
     /// Open an orbital display and connect to the scheme
+    /// The VT inputd gave this Orbital (it numbers consumers in open order, so
+    /// it is not necessarily the VT= the init script asked for).
+    pub fn own_vt(&self) -> Option<usize> {
+        let mut buf = [0u8; 256];
+        let n = libredox::call::fpath(std::os::fd::AsRawFd::as_raw_fd(&self.input.event_handle()) as usize, &mut buf).ok()?;
+        let path = std::str::from_utf8(&buf[..n]).ok()?;
+        path.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+
     pub fn open_display(config: Rc<Config>) -> io::Result<Self> {
         let input_handle = ConsumerHandle::new_vt()?;
 
