@@ -1063,6 +1063,28 @@ impl OrbitalScheme {
         self.shortcuts_widget.enabled = false;
     }
 
+    /// Bring the window with this title to the front and focus it (the COSMIC comp window,
+    /// so its picker is not hidden behind the Orbital window that had focus).
+    fn raise_window_titled(&mut self, title: &str) {
+        let Some(id) = self.windows.iter().find(|(_, w)| w.title == title).map(|(id, _)| *id) else {
+            return;
+        };
+        if self.order.focused() == Some(id) {
+            return;
+        }
+        if self.windows.get(&id).map(|w| w.zorder == WindowZOrder::Back).unwrap_or(true) {
+            return;
+        }
+        if let Some(old) = self.order.focused() {
+            self.focus(old, false);
+        }
+        self.order.make_focused(id);
+        self.focus(id, true);
+        if let Some(window) = self.windows.get(&id) {
+            self.compositor.schedule(window.rect());
+        }
+    }
+
     // Process incoming key events
     fn key_event(&mut self, event: KeyEvent) {
         self.track_modifier_state(event.scancode, event.pressed);
@@ -1086,6 +1108,9 @@ impl OrbitalScheme {
             && event.scancode != orbclient::K_SUPER
         {
             self.close_overlays();
+            if matches!(event.scancode, orbclient::K_SPACE | orbclient::K_A | orbclient::K_T) {
+                self.raise_window_titled("COSMIC");
+            }
 
             let shift = self.modifier_state & SHIFT_ANY_MODIFIER != 0;
             match event.scancode {
@@ -1134,6 +1159,7 @@ impl OrbitalScheme {
             && self.modifier_state & (CONTROL_MODIFIER | ALT_MODIFIER) == (CONTROL_MODIFIER | ALT_MODIFIER)
             && matches!(event.scancode, orbclient::K_A | orbclient::K_SPACE | orbclient::K_T)
         {
+            self.raise_window_titled("COSMIC");
             if let Some((id, window)) = self.windows.iter_mut().next() {
                 info!("sending global hotkey {:?} to {}, {}", event, id.0, window.title);
                 let mut hot = event.to_event();
