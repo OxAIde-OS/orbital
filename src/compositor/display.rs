@@ -259,7 +259,7 @@ impl Displays {
             .iter()
         {
             let connector_info = display_handle.get_connector(connector, true)?;
-            log::info!(
+            let probe_msg = format!(
                 "probe: connector {:?} {:?}: {:?}, {} modes{}",
                 connector,
                 connector_info.interface(),
@@ -271,6 +271,8 @@ impl Displays {
                     .map(|m| format!(", first {}x{}@{}", m.size().0, m.size().1, m.vrefresh()))
                     .unwrap_or_default()
             );
+            log::info!("{probe_msg}");
+            crate::core::orbital_file("/tmp/orbital-gpu.log", &probe_msg);
             if connector_info.state() == State::Connected && !connector_info.modes().is_empty() {
                 connected.push((connector, connector_info));
             }
@@ -306,7 +308,9 @@ impl Displays {
         }
         for e in &extra {
             let (w, h) = e.size();
-            log::info!("mirror output {:?} {}: {}x{}", e.connector, e.name, w, h);
+            let m = format!("mirror output {:?} {}: {}x{}", e.connector, e.name, w, h);
+            log::info!("{m}");
+            crate::core::orbital_file("/tmp/orbital-gpu.log", &m);
         }
 
         Ok(Displays {
