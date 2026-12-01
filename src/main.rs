@@ -79,13 +79,17 @@ fn orbital() -> Result<(), String> {
 /// Startup messages and errors are logged to RedoxLogger with filter set to DEBUG
 fn main() {
     redox_log::RedoxLogger::init_timezone();
+    // Orbital's stderr goes nowhere: keep panics where they can be read.
+    std::panic::set_hook(Box::new(|info| {
+        crate::core::orbital_note(&format!("orbital PANIC: {info}"));
+    }));
     match orbital() {
         Ok(()) => {
             info!("ran to completion successfully, exiting with status=0");
             std::process::exit(0);
         }
         Err(e) => {
-            error!("error during daemon execution, exiting with status=1: {e}");
+            crate::core::orbital_note(&format!("orbital: error during daemon execution, exiting with status=1: {e}"));
             std::process::exit(1);
         }
     }

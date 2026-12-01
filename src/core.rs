@@ -85,6 +85,27 @@ user_data! {
     }
 }
 
+/// Append a line to /tmp/orbital-error.log (and the normal log): Orbital's stderr is lost.
+pub(crate) fn orbital_note(msg: &str) {
+    error!("{msg}");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/orbital-error.log")
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Log which call failed before the error propagates.
+fn octx<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> Result<T, E> {
+    if let Err(e) = &r {
+        orbital_note(&format!("orbital: main loop error in {what}: {e}"));
+    }
+    r
+}
+
 impl Orbital {
     /// Open an orbital display and connect to the scheme
     pub fn open_display(config: Rc<Config>) -> io::Result<Self> {
@@ -201,7 +222,7 @@ impl Orbital {
         let mut request_buf = Vec::with_capacity(16);
 
         'events: while let Some(event_res) = fake_input_event.take().or_else(|| event_iter.next()) {
-            match event_res? {
+            match octx(event_res, "event queue")? {
                 Source::Scheme => {
                     loop {
                         match self
@@ -213,6 +234,7 @@ impl Orbital {
                                 if err.errno == EWOULDBLOCK || err.errno == EAGAIN {
                                     continue 'events;
                                 } else {
+                                    orbital_note(&format!("orbital: scheme read_requests failed: {err}"));
                                     return Err(err.into());
                                 }
                             }
@@ -238,7 +260,7 @@ impl Orbital {
                                             .delayed
                                             .remove(idx)
                                             .expect("already found at index");
-                                        self.scheme_write(Response::err(ECANCELED, op))?;
+                                        octx(self.scheme_write(Response::err(ECANCELED, op)), "scheme_write(ECANCELED)")?;
                                     }
                                     fake_input_event = Some(Ok(Source::Input));
                                     continue;
@@ -249,7 +271,7 @@ impl Orbital {
                             let op = match req.op() {
                                 Ok(op) => op,
                                 Err(req) => {
-                                    self.scheme_write(Response::err(EOPNOTSUPP, req))?;
+                                    octx(self.scheme_write(Response::err(EOPNOTSUPP, req)), "scheme_write(EOPNOTSUPP)")?;
                                     continue;
                                 }
                             };
@@ -267,20 +289,20 @@ impl Orbital {
                                 if should_delay && res == Ok(0) {
                                     self.delayed.push_back((caller_ctx, read_op));
                                 } else {
-                                    self.scheme_write(Response::new(res, read_op))?;
+                                    octx(self.scheme_write(Response::new(res, read_op)), "scheme_write(read response)")?;
                                 }
                             } else {
                                 let resp = op.handle_sync(caller_ctx, &mut self, &mut state);
-                                self.scheme_write(resp)?;
+                                octx(self.scheme_write(resp), "scheme_write(response)")?;
                             }
                         }
-                        self.handle_after()?;
+                        if let Err(e) = self.handle_after() { orbital_note(&format!("orbital: handle_after failed (continuing): {e}")); }
                     }
                 }
                 Source::Input => {
                     let mut events = [Event::new(); 16];
                     loop {
-                        match self.input.read_events(&mut events)? {
+                        match octx(self.input.read_events(&mut events), "input read_events")? {
                             ConsumerHandleEvent::Events(&[]) => break,
                             ConsumerHandleEvent::Events(events) => {
                                 let mut delayed_left = self.delayed.len();
@@ -305,7 +327,7 @@ impl Orbital {
                                     if should_delay && res == Ok(0) {
                                         self.delayed.push_back((ctx, read_op));
                                     } else {
-                                        self.scheme_write(Response::new(res, read_op))?;
+                                        octx(self.scheme_write(Response::new(res, read_op)), "scheme_write(read response)")?;
                                     }
                                 }
 
@@ -334,13 +356,13 @@ impl Orbital {
                             }
                         }
                     }
-                    self.handle_after()?;
+                    if let Err(e) = self.handle_after() { orbital_note(&format!("orbital: handle_after failed (continuing): {e}")); }
                     #[cfg(feature = "wayland")]
-                    wayland_display.flush()?;
+                    octx(wayland_display.flush(), "wayland flush")?;
                 }
                 Source::DisplayHandle => {
                     self.handler.handle_display_event();
-                    self.handle_after()?;
+                    if let Err(e) = self.handle_after() { orbital_note(&format!("orbital: handle_after failed (continuing): {e}")); }
                 }
                 Source::WaylandSocket => {
                     #[cfg(feature = "wayland")]
