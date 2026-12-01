@@ -28,6 +28,9 @@ struct Mirror {
 pub struct Compositor {
     displays: Displays,
     mirrors: Vec<Mirror>,
+    /// Mirror shows a 1:1 crop that follows the activity (sharp text) instead of the scaled whole screen.
+    mirror_crop: bool,
+    mirror_off: (i32, i32),
     /// GPU compositing (None: CPU compositing): the GPU, the framebuffer
     /// each display scans out, and the screen buffers' dma-bufs.
     gpu: Option<crate::gpu::Gpu>,
@@ -90,6 +93,8 @@ impl Compositor {
             displays,
             gpu: None,
             mirrors: Vec::new(),
+            mirror_crop: std::path::Path::new("/etc/orbital-mirror-crop").exists(),
+            mirror_off: (0, 0),
             gpu_fbs: Vec::new(),
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
@@ -273,32 +278,49 @@ impl Compositor {
         if shown.is_ok() {
             self.gpu_front = back;
         }
-        // The mirrors: the same scene scaled, with a software cursor.
+        // The mirrors: the same scene with a software cursor, scaled to fit, or (crop mode)
+        // a 1:1 window onto it that follows the latest damage.
         if !self.mirrors.is_empty() {
             let (sw, sh) = (screen.width(), screen.height());
             let handle = &self.displays.display_handle;
             let cursor_rect = self.cursor_rect();
+            if self.mirror_crop && (total.width() as u64 * total.height() as u64) < (sw as u64 * sh as u64) / 2 {
+                let (cx, cy) = (total.left() - origin.0 + total.width() as i32 / 2, total.top() - origin.1 + total.height() as i32 / 2);
+                self.mirror_off = (cx, cy);
+            }
+            let crop = self.mirror_crop;
+            let center = self.mirror_off;
             for m in self.mirrors.iter_mut() {
                 let mback = 1 - m.front;
                 let (idx, fb) = m.bufs[mback];
                 let Some(gpu) = self.gpu.as_mut() else { break };
-                gpu.begin_mirror(idx, background, sw, sh);
-                draw(gpu, origin);
+                let (ow, oh) = m.out.size();
+                let (mut view_origin, view_w, view_h) = (origin, sw, sh);
+                if crop {
+                    let ox = (center.0 - ow as i32 / 2).clamp(0, (sw as i32 - ow as i32).max(0));
+                    let oy = (center.1 - oh as i32 / 2).clamp(0, (sh as i32 - oh as i32).max(0));
+                    view_origin = (origin.0 + ox, origin.1 + oy);
+                    gpu.begin(idx, background);
+                } else {
+                    gpu.begin_mirror(idx, background, sw, sh);
+                }
+                draw(gpu, view_origin);
                 gpu.image(
                     crate::gpu::Key::Cursor,
                     orbclient::Renderer::data(&*self.cursor),
                     self.cursor.width(),
                     self.cursor.height(),
                     true,
-                    &cursor_rect.translate(-origin.0, -origin.1),
+                    &cursor_rect.translate(-view_origin.0, -view_origin.1),
                 );
                 // A thin red frame marks the mirror image (what is on the external monitor).
+                let (fw, fh) = if crop { (ow, oh) } else { (view_w, view_h) };
                 let red = Color::rgba(255, 0, 0, 255);
                 for r in [
-                    Rect::new(0, 0, sw, 4),
-                    Rect::new(0, sh as i32 - 4, sw, 4),
-                    Rect::new(0, 0, 4, sh),
-                    Rect::new(sw as i32 - 4, 0, 4, sh),
+                    Rect::new(0, 0, fw, 4),
+                    Rect::new(0, fh as i32 - 4, fw, 4),
+                    Rect::new(0, 0, 4, fh),
+                    Rect::new(fw as i32 - 4, 0, 4, fh),
                 ] {
                     gpu.fill(&r, red);
                 }
@@ -306,7 +328,7 @@ impl Compositor {
                 let shown = m.out.show(handle, m.crtc, fb);
                 m.frames += 1;
                 if m.frames <= 3 || m.frames % 200 == 0 {
-                    gnote!("mirror frame {}: out {} fb {:?} {}x{} -> {:?}", m.frames, idx, fb, sw, sh, shown.as_ref().map(|_| ()));
+                    gnote!("mirror frame {}: out {} fb {:?} {}x{} crop {} -> {:?}", m.frames, idx, fb, sw, sh, crop, shown.as_ref().map(|_| ()));
                 }
                 if let Err(err) = shown {
                     error!("failed to show the mirror frame: {err}");
