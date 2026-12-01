@@ -11,12 +11,22 @@ use orbclient::{Color, image::Image};
 
 mod display;
 
-use self::display::Displays;
+use self::display::{Displays, ExtraOutput};
 
 pub(crate) use self::display::{Display, SCALE_BASELINE};
 
+/// An extra output (mini DP) showing the primary display scaled, double-buffered.
+struct Mirror {
+    out: ExtraOutput,
+    crtc: drm::control::crtc::Handle,
+    /// (GPU output index, framebuffer) of the two buffers
+    bufs: Vec<(usize, framebuffer::Handle)>,
+    front: usize,
+}
+
 pub struct Compositor {
     displays: Displays,
+    mirrors: Vec<Mirror>,
     /// GPU compositing (None: CPU compositing): the GPU, the framebuffer
     /// each display scans out, and the screen buffers' dma-bufs.
     gpu: Option<crate::gpu::Gpu>,
@@ -78,6 +88,7 @@ impl Compositor {
         let mut compositor = Compositor {
             displays,
             gpu: None,
+            mirrors: Vec::new(),
             gpu_fbs: Vec::new(),
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
@@ -125,6 +136,7 @@ impl Compositor {
         let screen = display.screen_rect();
         let mut fbs = Vec::new();
         let mut bufs = Vec::new();
+        let mut bufs_keep: Vec<std::os::fd::OwnedFd> = Vec::new();
         for _ in 0..2 {
             let result = gpu.add_output(screen.width(), screen.height()).and_then(|(_, fd, pitch)| {
                 let fb = display
@@ -147,6 +159,33 @@ impl Compositor {
             }
         }
         gnote!("GPU compositing on {} ({}x{}), double-buffered: fbs {:?}", gpu.renderer, screen.width(), screen.height(), fbs);
+        // Mirror the other connected outputs (mini DP) on their own CRTCs.
+        let mut taken = vec![self.displays.displays[0].crtc()];
+        self.mirrors.clear();
+        for out in self.displays.extra.clone() {
+            let (w, h) = out.size();
+            let built = (|| -> Result<Mirror, String> {
+                let crtc = out.pick_crtc(handle, &taken).map_err(|e| e.to_string())?;
+                let mut bufs = Vec::new();
+                for _ in 0..2 {
+                    let (idx, fd, pitch) = gpu.add_output(w, h)?;
+                    let fb = out.import_dmabuf(handle, std::os::fd::AsFd::as_fd(&fd), pitch).map_err(|e| format!("import: {e}"))?;
+                    bufs.push((idx, fb));
+                    bufs_keep.push(fd);
+                }
+                out.show(handle, crtc, bufs[1].1).map_err(|e| format!("show: {e}"))?;
+                Ok(Mirror { out: out.clone(), crtc, bufs, front: 1 })
+            })();
+            match built {
+                Ok(m) => {
+                    gnote!("mirroring {} ({}x{}) on {:?}", m.out.name, w, h, m.crtc);
+                    taken.push(m.crtc);
+                    self.mirrors.push(m);
+                }
+                Err(err) => gnote!("mirror of {} failed: {err}", out.name),
+            }
+        }
+        bufs.extend(bufs_keep);
         self.gpu = Some(gpu);
         self.gpu_fbs = fbs;
         self._gpu_bufs = bufs;
@@ -165,6 +204,12 @@ impl Compositor {
             for fb in self.gpu_fbs.drain(..) {
                 let _ = self.displays.display_handle.destroy_framebuffer(fb);
             }
+            for m in self.mirrors.drain(..) {
+                let _ = self.displays.display_handle.set_crtc(m.crtc, None, (0, 0), &[], None);
+                for (_, fb) in m.bufs {
+                    let _ = self.displays.display_handle.destroy_framebuffer(fb);
+                }
+            }
             self._gpu_bufs.clear();
         }
     }
@@ -182,7 +227,7 @@ impl Compositor {
 
     /// Draw a frame with the GPU if anything changed: `draw` adds the
     /// windows and overlays on top of the background; the cursor follows.
-    pub fn redraw_gpu(&mut self, background: Color, draw: impl FnOnce(&mut crate::gpu::Gpu, (i32, i32))) {
+    pub fn redraw_gpu(&mut self, background: Color, mut draw: impl FnMut(&mut crate::gpu::Gpu, (i32, i32))) {
         let mut total: Option<Rect> = None;
         for r in self.redraws.drain(..) {
             if !r.is_empty() {
@@ -227,6 +272,33 @@ impl Compositor {
         if shown.is_ok() {
             self.gpu_front = back;
         }
+        // The mirrors: the same scene scaled, with a software cursor.
+        if !self.mirrors.is_empty() {
+            let (sw, sh) = (screen.width(), screen.height());
+            let handle = &self.displays.display_handle;
+            let cursor_rect = self.cursor_rect();
+            for m in self.mirrors.iter_mut() {
+                let mback = 1 - m.front;
+                let (idx, fb) = m.bufs[mback];
+                let Some(gpu) = self.gpu.as_mut() else { break };
+                gpu.begin_mirror(idx, background, sw, sh);
+                draw(gpu, origin);
+                gpu.image(
+                    crate::gpu::Key::Cursor,
+                    orbclient::Renderer::data(&*self.cursor),
+                    self.cursor.width(),
+                    self.cursor.height(),
+                    true,
+                    &cursor_rect.translate(-origin.0, -origin.1),
+                );
+                gpu.end();
+                if let Err(err) = m.out.show(handle, m.crtc, fb) {
+                    error!("failed to show the mirror frame: {err}");
+                } else {
+                    m.front = mback;
+                }
+            }
+        }
         if let Some((drawn, (centre, err), (corner, _))) = probe {
             info!(
                 "GPU frame {n}: redraw {}x{} at {},{}; {drawn} windows; centre {centre:#010x}, corner {corner:#010x}; GL error {err:#x}; flip {:?}",
@@ -256,6 +328,7 @@ impl Compositor {
         self.cursor_display = None;
         // The old display's framebuffers go with it.
         self.gpu = None;
+        self.mirrors.clear();
         self.gpu_fbs.clear();
         self._gpu_bufs.clear();
         self.displays = displays;
@@ -332,6 +405,7 @@ impl Compositor {
             // New size: new screen buffer (the display already switched to
             // its resized CPU buffer).
             self.gpu = None;
+            self.mirrors.clear();
             self.gpu_fbs.clear();
             self._gpu_bufs.clear();
             self.init_gpu();

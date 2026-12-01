@@ -162,6 +162,50 @@ pub(super) struct Displays {
     pub(super) display_handle: DrmHandle,
     supports_hw_cursor: bool,
     pub(super) displays: Vec<Display>,
+    /// Further connected outputs (e.g. the SP3's mini DisplayPort): they
+    /// mirror the primary display (GPU compositing only).
+    pub(super) extra: Vec<ExtraOutput>,
+}
+
+/// A connected output that mirrors the primary display.
+#[derive(Clone)]
+pub(super) struct ExtraOutput {
+    pub connector: connector::Handle,
+    pub name: String,
+    pub mode: drm::control::Mode,
+}
+
+impl ExtraOutput {
+    pub fn size(&self) -> (u32, u32) {
+        let (w, h) = self.mode.size();
+        (u32::from(w), u32::from(h))
+    }
+
+    /// A CRTC for this output that is not in `taken`.
+    pub fn pick_crtc(&self, handle: &DrmHandle, taken: &[crtc::Handle]) -> io::Result<crtc::Handle> {
+        let info = handle.get_connector(self.connector, false)?;
+        let res = handle.resource_handles()?;
+        let mut possible = Vec::new();
+        for enc in info.encoders() {
+            if let Ok(e) = handle.get_encoder(*enc) {
+                possible.extend(res.filter_crtcs(e.possible_crtcs()));
+            }
+        }
+        possible
+            .into_iter()
+            .find(|c| !taken.contains(c))
+            .ok_or_else(|| io::Error::other("no free CRTC for the mirror output"))
+    }
+
+    pub fn import_dmabuf(&self, handle: &DrmHandle, fd: BorrowedFd<'_>, pitch: u32) -> io::Result<framebuffer::Handle> {
+        let size = self.size();
+        let bo = handle.prime_fd_to_buffer(fd)?;
+        handle.add_framebuffer(&ExternalBuffer { size, pitch, handle: bo }, 24, 32)
+    }
+
+    pub fn show(&self, handle: &DrmHandle, crtc: crtc::Handle, fb: framebuffer::Handle) -> io::Result<()> {
+        handle.set_crtc(crtc, Some(fb), (0, 0), &[self.connector], Some(self.mode))
+    }
 }
 
 impl Displays {
@@ -207,7 +251,7 @@ impl Displays {
             None
         };
 
-        let mut displays: Vec<Display> = vec![];
+        let mut connected = Vec::new();
         for &connector in display_handle
             .resource_handles()
             .unwrap()
@@ -215,29 +259,61 @@ impl Displays {
             .iter()
         {
             let connector_info = display_handle.get_connector(connector, true)?;
-            if connector_info.state() == State::Connected {
-                let x = if let Some(last) = displays.last() {
-                    last.screen_rect().right()
-                } else {
-                    0
-                };
-                let y = 0;
+            log::info!(
+                "probe: connector {:?} {:?}: {:?}, {} modes{}",
+                connector,
+                connector_info.interface(),
+                connector_info.state(),
+                connector_info.modes().len(),
+                connector_info
+                    .modes()
+                    .first()
+                    .map(|m| format!(", first {}x{}@{}", m.size().0, m.size().1, m.vrefresh()))
+                    .unwrap_or_default()
+            );
+            if connector_info.state() == State::Connected && !connector_info.modes().is_empty() {
+                connected.push((connector, connector_info));
+            }
+        }
+        // The internal panel is the primary display (login, focus, GPU
+        // compositing); other outputs mirror it.
+        connected.sort_by_key(|(_, info)| {
+            !matches!(
+                info.interface(),
+                connector::Interface::EmbeddedDisplayPort | connector::Interface::LVDS | connector::Interface::DSI
+            )
+        });
 
+        let mut displays: Vec<Display> = vec![];
+        let mut extra = Vec::new();
+        for (connector, connector_info) in connected {
+            if displays.is_empty() {
                 displays.push(Display::new(
-                    x,
-                    y,
+                    0,
+                    0,
                     &display_handle,
                     connector,
                     connector_info,
                     hw_cursor,
                 )?);
+            } else {
+                extra.push(ExtraOutput {
+                    connector,
+                    name: format!("{:?}", connector_info.interface()),
+                    mode: connector_info.modes()[0],
+                });
             }
+        }
+        for e in &extra {
+            let (w, h) = e.size();
+            log::info!("mirror output {:?} {}: {}x{}", e.connector, e.name, w, h);
         }
 
         Ok(Displays {
             display_handle,
             supports_hw_cursor: hw_cursor.is_some(),
             displays,
+            extra,
         })
     }
 
@@ -397,6 +473,10 @@ impl Display {
     }
 
     /// Put a framebuffer on this display (a page flip for the GPU path).
+    pub(super) fn crtc(&self) -> crtc::Handle {
+        self.map.crtc
+    }
+
     pub(super) fn show_fb(&mut self, display_handle: &DrmHandle, fb: framebuffer::Handle) -> io::Result<()> {
         let mode = display_handle.get_connector(self.map.connector, false)?.modes()[0];
         display_handle.set_crtc(self.map.crtc, Some(fb), (0, 0), &[self.map.connector], Some(mode))

@@ -405,6 +405,23 @@ impl Gpu {
         }
     }
 
+    /// Start a frame on output `idx` showing a `lw` x `lh` screen scaled to
+    /// fit it (letterboxed): the mirror of the primary display.
+    pub fn begin_mirror(&mut self, idx: usize, bg: Color, lw: u32, lh: u32) {
+        self.begin(idx, Color::rgb(0, 0, 0));
+        let o = &self.outputs[idx];
+        let sc = (o.w as f32 / lw as f32).min(o.h as f32 / lh as f32);
+        let (vw, vh) = ((lw as f32 * sc) as i32, (lh as f32 * sc) as i32);
+        let (vx, vy) = ((o.w as i32 - vw) / 2, (o.h as i32 - vh) / 2);
+        let gl = &self.gl;
+        unsafe {
+            (gl.glViewport)(vx, vy, vw, vh);
+            (gl.glUniform2f)(self.u_screen, lw as f32, lh as f32);
+        }
+        // Fill the screen area with the desktop background (the rest stays black).
+        self.fill(&Rect::new(0, 0, lw, lh), Color::rgba(bg.r(), bg.g(), bg.b(), 255));
+    }
+
     /// Wait for the frame to be in memory (the display reads it directly).
     pub fn end(&mut self) {
         unsafe { (self.gl.glFinish)() };
