@@ -66,9 +66,23 @@ pub struct Orbital {
     /// Handle to "/scheme/input/consumer" to receive input events.
     input: ConsumerHandle,
 
-    handler: OrbitalScheme,
+    pub(crate) handler: OrbitalScheme,
     handles: HashMap<usize, Handle>,
     next_id: usize,
+    #[cfg(feature = "wayland")]
+    pub(crate) wayland: crate::wayland::WaylandState,
+    #[cfg(feature = "wayland")]
+    pub(crate) wayland_display: Option<crate::wayland::WaylandDisplay>,
+}
+
+user_data! {
+    pub enum Source {
+        Scheme,
+        Input,
+        DisplayHandle,
+        WaylandSocket,
+        WaylandDisplay,
+    }
 }
 
 impl Orbital {
@@ -87,9 +101,15 @@ impl Orbital {
         })?;
 
         let compositor = Compositor::new(DrmHandle::from_file(display)?)?;
+        #[cfg(feature = "wayland")]
+        let rect = compositor.screen_rect();
 
         let handler =
             OrbitalScheme::new(compositor, config).map_err(|err| io::Error::other(err))?;
+
+        #[cfg(feature = "wayland")]
+        let (display, wayland) =
+            crate::wayland::WaylandDisplay::new(rect.width(), rect.height(), 1)?;
 
         Ok(Orbital {
             scheme,
@@ -99,6 +119,10 @@ impl Orbital {
             handler,
             handles: HashMap::new(),
             next_id: 0,
+            #[cfg(feature = "wayland")]
+            wayland: wayland,
+            #[cfg(feature = "wayland")]
+            wayland_display: Some(display),
         })
     }
 
@@ -115,14 +139,6 @@ impl Orbital {
         scheme_name: &str,
         login_cmd: &mut std::process::Command,
     ) -> Result<(), Error> {
-        user_data! {
-            enum Source {
-                Scheme,
-                Input,
-                DisplayHandle,
-            }
-        }
-
         let event_queue = EventQueue::<Source>::new()?;
 
         //TODO: Figure out why rand: gets opened after this: libredox::call::setrens(0, 0)?;
@@ -140,6 +156,14 @@ impl Orbital {
 
             std::env::set_var("ORBITAL_DISPLAY", format!("/scheme/{scheme_name}"))
         };
+
+        #[cfg(feature = "wayland")]
+        let mut wayland_display = self
+            .wayland_display
+            .take()
+            .expect("wayland display missing");
+        #[cfg(feature = "wayland")]
+        let _ = wayland_display.bind(&event_queue);
 
         event_queue.subscribe(scheme_fd, Source::Scheme, event::EventFlags::READ)?;
         event_queue.subscribe(input_fd as usize, Source::Input, event::EventFlags::READ)?;
@@ -292,10 +316,20 @@ impl Orbital {
                         }
                     }
                     self.handle_after()?;
+                    #[cfg(feature = "wayland")]
+                    wayland_display.flush()?;
                 }
                 Source::DisplayHandle => {
                     self.handler.handle_display_event();
                     self.handle_after()?;
+                }
+                Source::WaylandSocket => {
+                    #[cfg(feature = "wayland")]
+                    let _ = wayland_display.handle_socket();
+                }
+                Source::WaylandDisplay => {
+                    #[cfg(feature = "wayland")]
+                    let _ = wayland_display.handle_display(&mut self);
                 }
             }
         }
@@ -685,7 +719,7 @@ impl Orbital {
     }
 
     /// Called after a batch of any events have been handled
-    fn handle_after(&mut self) -> io::Result<()> {
+    pub(crate) fn handle_after(&mut self) -> io::Result<()> {
         for (handle_id, handle) in &self.handles {
             let crate::core::Handle::Window(window_id) = *handle else {
                 continue;
@@ -702,6 +736,9 @@ impl Orbital {
                 window.notified_read = false;
             }
         }
+
+        #[cfg(feature = "wayland")]
+        self.handle_wayland_events();
 
         self.handler.redraw();
         Ok(())

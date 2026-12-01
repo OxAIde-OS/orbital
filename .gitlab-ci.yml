@@ -12,4 +12,5 @@ fmt:
 
 test:redox:
   script:
+  - redoxer pkg libxkbcommon
   - redoxer test -- -- --nocapture

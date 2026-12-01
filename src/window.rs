@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use crate::config::Config;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowId(pub usize);
 
 /// Where window decorations are drawn: the display (CPU compositing) or an

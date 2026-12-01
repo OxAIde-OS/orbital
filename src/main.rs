@@ -13,6 +13,8 @@ mod compositor;
 mod config;
 mod core;
 mod scheme;
+#[cfg(feature = "wayland")]
+mod wayland;
 mod widget;
 mod window;
 mod window_order;
@@ -48,6 +50,10 @@ fn orbital() -> Result<(), String> {
     };
 
     let config = Rc::new(Config::from_path("/usr/share/ui/orbital.toml"));
+    #[cfg(feature = "wayland")]
+    unsafe {
+        std::env::set_var("XDG_RUNTIME_DIR", "/tmp");
+    }
 
     let orbital = Orbital::open_display(config)
         .map_err(|e| format!("could not open display, caused by: {}", e))?;
