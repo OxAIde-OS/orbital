@@ -1128,6 +1128,21 @@ impl OrbitalScheme {
             }
         }
 
+        // Global launcher hotkeys that work from any window (the COSMIC comp only sees keys while
+        // it has focus): Ctrl+Alt+A / Ctrl+Alt+Space / Ctrl+Alt+T go to the bar like Super combos.
+        if event.pressed
+            && self.modifier_state & (CONTROL_MODIFIER | ALT_MODIFIER) == (CONTROL_MODIFIER | ALT_MODIFIER)
+            && matches!(event.scancode, orbclient::K_A | orbclient::K_SPACE | orbclient::K_T)
+        {
+            if let Some((id, window)) = self.windows.iter_mut().next() {
+                info!("sending global hotkey {:?} to {}, {}", event, id.0, window.title);
+                let mut hot = event.to_event();
+                hot.code += 0x1000_0000;
+                window.event(hot);
+            }
+            return;
+        }
+
         if self.cursor_simulate_enabled && self.simulate_mouse_event(&event) {
             return;
         }
