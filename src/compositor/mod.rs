@@ -44,6 +44,16 @@ pub struct Compositor {
     cursor_hot_y: i32,
 }
 
+/// Log a compositing-mode message to the normal log and to /tmp/orbital-gpu.log
+/// (Orbital's own log is hard to find on the SP3).
+macro_rules! gnote {
+    ($($t:tt)*) => {{
+        let m = format!($($t)*);
+        log::info!("{m}");
+        crate::core::orbital_file("/tmp/orbital-gpu.log", &m);
+    }};
+}
+
 impl Compositor {
     pub fn new(display_handle: DrmHandle) -> io::Result<Self> {
         let displays = Displays::new(display_handle)?;
@@ -98,13 +108,13 @@ impl Compositor {
     fn init_gpu(&mut self) {
         self.stop_gpu();
         if self.displays.displays.len() != 1 {
-            info!("CPU compositing ({} displays; GPU compositing handles one)", self.displays.displays.len());
+            gnote!("CPU compositing ({} displays; GPU compositing handles one)", self.displays.displays.len());
             return;
         }
         let mut gpu = match crate::gpu::Gpu::new() {
             Ok(gpu) => gpu,
             Err(err) => {
-                info!("CPU compositing: {err}");
+                gnote!("CPU compositing: {err}");
                 return;
             }
         };
@@ -128,7 +138,7 @@ impl Compositor {
                     bufs.push(fd);
                 }
                 Err(err) => {
-                    info!("CPU compositing: {err}");
+                    gnote!("CPU compositing: {err}");
                     for fb in fbs {
                         let _ = handle.destroy_framebuffer(fb);
                     }
@@ -136,7 +146,7 @@ impl Compositor {
                 }
             }
         }
-        info!("GPU compositing on {} ({}x{}), double-buffered: fbs {:?}", gpu.renderer, screen.width(), screen.height(), fbs);
+        gnote!("GPU compositing on {} ({}x{}), double-buffered: fbs {:?}", gpu.renderer, screen.width(), screen.height(), fbs);
         self.gpu = Some(gpu);
         self.gpu_fbs = fbs;
         self._gpu_bufs = bufs;

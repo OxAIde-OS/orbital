@@ -98,6 +98,14 @@ pub(crate) fn orbital_note(msg: &str) {
     }
 }
 
+/// Append a line to a file (best effort).
+pub(crate) fn orbital_file(path: &str, msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 /// Log which call failed before the error propagates.
 fn octx<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> Result<T, E> {
     if let Err(e) = &r {
