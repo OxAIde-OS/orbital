@@ -31,6 +31,7 @@ pub struct Compositor {
     /// Mirror shows a 1:1 crop that follows the activity (sharp text) instead of the scaled whole screen.
     mirror_crop: bool,
     mirror_off: (i32, i32),
+    mirror_cursor_last: Instant,
     /// GPU compositing (None: CPU compositing): the GPU, the framebuffer
     /// each display scans out, and the screen buffers' dma-bufs.
     gpu: Option<crate::gpu::Gpu>,
@@ -95,6 +96,7 @@ impl Compositor {
             mirrors: Vec::new(),
             mirror_crop: std::path::Path::new("/etc/orbital-mirror-crop").exists(),
             mirror_off: (0, 0),
+            mirror_cursor_last: Instant::now(),
             gpu_fbs: Vec::new(),
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
@@ -486,10 +488,24 @@ impl Compositor {
         )
     }
 
+    /// With a mirror output the cursor has to be redrawn (software cursor on the mirror) although
+    /// the primary display uses the hardware cursor; at most every 30 ms.
+    fn schedule_mirror_cursor(&mut self) {
+        if self.mirrors.is_empty() {
+            return;
+        }
+        if self.mirror_cursor_last.elapsed().as_millis() >= 30 {
+            self.mirror_cursor_last = Instant::now();
+            let r = self.cursor_rect();
+            self.schedule(r);
+        }
+    }
+
     pub fn update_cursor(&mut self, x: i32, y: i32, hot_x: i32, hot_y: i32, cursor: &Arc<Image>) {
         if !self.hw_cursor {
             self.schedule(self.cursor_rect());
         }
+        self.schedule_mirror_cursor();
 
         if self.hw_cursor {
             // FIXME support cursor spanning displays
@@ -565,6 +581,7 @@ impl Compositor {
         if !self.hw_cursor {
             self.schedule(self.cursor_rect());
         }
+        self.schedule_mirror_cursor();
     }
 
     pub fn redraw(&mut self, draw_windows: impl Fn(&mut Display, Rect)) {
