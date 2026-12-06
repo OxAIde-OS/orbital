@@ -418,7 +418,13 @@ impl Compositor {
         let height = screen_rect.height();
         // TODO: This is a hack, orblauncher should
         // talk with orbital to register this value
-        let taskbar_h = 48 * ((height / 1600) + 1);
+        // SP3: the COSMIC session has no orblauncher bar; it drops this marker so windows
+        // (the comp's maximized one) use the whole screen. Absent = classic desktop with the bar.
+        let taskbar_h = if std::path::Path::new("/tmp/orbital-no-taskbar").exists() {
+            0
+        } else {
+            48 * ((height / 1600) + 1)
+        };
         Rect::new(
             screen_rect.left(),
             screen_rect.top(),
