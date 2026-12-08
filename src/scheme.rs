@@ -1158,6 +1158,9 @@ impl OrbitalScheme {
         if event.pressed
             && self.modifier_state & (CONTROL_MODIFIER | ALT_MODIFIER) == (CONTROL_MODIFIER | ALT_MODIFIER)
             && matches!(event.scancode, orbclient::K_A | orbclient::K_SPACE | orbclient::K_T)
+            // With the COSMIC session (no Orbital taskbar) the press goes to the focused COSMIC window: cosmic-comp
+            // handles Ctrl+Alt+A etc. itself (old-tracker#31).
+            && !std::path::Path::new("/tmp/orbital-no-taskbar").exists()
         {
             self.raise_window_titled("COSMIC");
             if let Some((id, window)) = self.windows.iter_mut().next() {
