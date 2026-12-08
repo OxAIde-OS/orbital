@@ -13,6 +13,7 @@ mod compositor;
 mod config;
 mod core;
 mod scheme;
+mod stream;
 #[cfg(feature = "wayland")]
 mod wayland;
 mod widget;

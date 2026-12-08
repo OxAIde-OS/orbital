@@ -538,6 +538,17 @@ impl Gpu {
         }
     }
 
+    /// Read the current (just drawn) screen buffer back as BGRA bytes, top row first.
+    pub fn read_frame(&self, w: u32, h: u32, out: &mut Vec<u8>) {
+        out.resize(w as usize * h as usize * 4, 0);
+        unsafe {
+            (self.gl.glReadPixels)(0, 0, w as i32, h as i32, 0x1908 /* GL_RGBA */, GL_UNSIGNED_BYTE, out.as_mut_ptr().cast());
+        }
+        for px in out.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
+
     pub fn has_image(&self, key: Key) -> bool {
         self.keyed.contains_key(&key)
     }

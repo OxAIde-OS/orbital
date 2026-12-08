@@ -492,6 +492,14 @@ impl Display {
         display_handle.set_crtc(self.map.crtc, Some(self.map.fb), (0, 0), &[self.map.connector], Some(mode))
     }
 
+    /// The CPU-composited screen as BGRA bytes (width, height, data).
+    pub fn frame_bytes(&mut self) -> (u32, u32, &[u8]) {
+        let (w, h) = self.map.buffer.buffer().size();
+        let ptr = self.map.image_mut().data().as_ptr() as *const u8;
+        // Safety: the mapping lives as long as `self` and holds w*h 4-byte pixels.
+        (w as u32, h as u32, unsafe { slice::from_raw_parts(ptr, (w * h * 4) as usize) })
+    }
+
     pub fn screen_rect(&self) -> Rect {
         let size = self.map.buffer.buffer().size();
         Rect::new(self.x, self.y, size.0, size.1)

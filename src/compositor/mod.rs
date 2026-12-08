@@ -57,6 +57,7 @@ pub struct Compositor {
     cursor_y: i32,
     cursor_hot_x: i32,
     cursor_hot_y: i32,
+    stream: Option<crate::stream::Streamer>,
 }
 
 /// Log a compositing-mode message to the normal log and to /tmp/orbital-gpu.log
@@ -116,6 +117,7 @@ impl Compositor {
             cursor_y: 0,
             cursor_hot_x: 0,
             cursor_hot_y: 0,
+            stream: crate::stream::Streamer::from_config(),
         };
         compositor.init_gpu();
         Ok(compositor)
@@ -267,6 +269,17 @@ impl Compositor {
             );
         }
         gpu.end();
+        if let Some(st) = self.stream.as_mut() {
+            if st.due() {
+                let (w, h) = (screen.width(), screen.height());
+                let mut buf = Vec::new();
+                gpu.read_frame(w, h, &mut buf);
+                st.offer(w, h, &buf);
+            } else {
+                // Capture the settled state on a later pass.
+                self.redraws.push(Rect::new(0, 0, 1, 1));
+            }
+        }
         self.gpu_frames += 1;
         let n = self.gpu_frames;
         let probe = if n <= 5 || n % 100 == 0 {
@@ -597,7 +610,20 @@ impl Compositor {
         // Sync any parts of displays that changed
         if let Some(total_redraw) = total_redraw_opt {
             self.sync_rect(total_redraw);
+            self.stream_cpu_frame();
         }
+    }
+
+    /// Frame streaming of the CPU-composited screen (rate limited; a throttled capture asks for
+    /// one more redraw so the final state of an animation is still sent).
+    fn stream_cpu_frame(&mut self) {
+        let Some(st) = self.stream.as_mut() else { return };
+        if !st.due() {
+            self.redraws.push(Rect::new(0, 0, 1, 1));
+            return;
+        }
+        let (w, h, data) = self.displays.displays[0].frame_bytes();
+        st.offer(w, h, data);
     }
 
     fn redraw_windows(&mut self, draw_windows: impl Fn(&mut Display, Rect)) -> Option<Rect> {

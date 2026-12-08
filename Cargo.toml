@@ -22,6 +22,8 @@ redox-scheme = "0.11.2"
 libredox = "0.1.18"
 # dlopen/ioctl/mmap for GPU compositing (src/gpu.rs)
 libc = "0.2"
+# JPEG frames for the frame stream (src/stream.rs); MIT/Apache-2.0
+jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
 plain = "0.2"
 serde = "1"
 serde_derive = "1"
