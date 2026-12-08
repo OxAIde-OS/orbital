@@ -313,6 +313,12 @@ impl Displays {
             crate::core::orbital_file("/tmp/orbital-gpu.log", &m);
         }
 
+        if displays.is_empty() {
+            // A display scheme without a connected output (a GPU driver that claimed a GPU with
+            // no panel): fail cleanly instead of panicking later on displays()[0].
+            return Err(io::Error::other("the display has no connected output"));
+        }
+
         Ok(Displays {
             display_handle,
             supports_hw_cursor: hw_cursor.is_some(),

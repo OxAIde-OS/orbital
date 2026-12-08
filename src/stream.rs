@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
+/// A frame is repeated after this long without a change.
+const IDLE_REPEAT: Duration = Duration::from_secs(1);
+
 pub const CONFIG_PATH: &str = "/etc/orbital-stream";
 
 type Latest = Arc<Mutex<Option<(u32, u32, Arc<Vec<u8>>)>>>;
@@ -137,10 +140,13 @@ fn sender(host: String, port: u16, period: Duration, format: Format, latest: Lat
     let mut next = Instant::now();
     let (mut sent, mut report) = (0u64, Instant::now());
     let mut last_sent: Option<Arc<Vec<u8>>> = None;
+    let mut last_send = Instant::now();
     loop {
         let frame = latest.lock().ok().and_then(|l| l.clone());
-        // Skip a frame that is the one already sent (idle screen).
-        let frame = frame.filter(|(_, _, d)| !last_sent.as_ref().is_some_and(|l| Arc::ptr_eq(l, d)));
+        // Skip a frame that is the one already sent (idle screen), but repeat it every
+        // IDLE_REPEAT so a viewer that needs steady input (ffmpeg) keeps getting frames.
+        let idle = last_send.elapsed() >= IDLE_REPEAT;
+        let frame = frame.filter(|(_, _, d)| idle || !last_sent.as_ref().is_some_and(|l| Arc::ptr_eq(l, d)));
         if let Some((w, h, data)) = frame {
             if let Some(c) = &conn {
                 let stuck = c.progress.lock().map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(false);
@@ -157,6 +163,8 @@ fn sender(host: String, port: u16, period: Duration, format: Format, latest: Lat
                         dl("connected");
                         info!("frame stream: connected to {host}:{port} ({w}x{h})");
                         conn = Some(c);
+                        // A new connection starts with a full frame of the current screen.
+                        last_sent = None;
                     }
                     Err(err) => {
                         dl(&format!("connect err {err}"));
@@ -171,6 +179,7 @@ fn sender(host: String, port: u16, period: Duration, format: Format, latest: Lat
                     Ok(()) => {
                         sent += 1;
                         last_sent = Some(data);
+                        last_send = Instant::now();
                     }
                     Err(std::sync::mpsc::TrySendError::Full(_)) => {} // writer busy: this frame is dropped
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => conn = None,
