@@ -8,6 +8,7 @@ use std::{env, process::Command, rc::Rc};
 use config::Config;
 use core::Orbital;
 
+mod ktrace;
 mod gpu;
 mod compositor;
 mod config;

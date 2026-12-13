@@ -1087,6 +1087,9 @@ impl OrbitalScheme {
 
     // Process incoming key events
     fn key_event(&mut self, event: KeyEvent) {
+        if event.pressed {
+            crate::ktrace::ktrace("orbital", &format!("scancode {:#x}", event.scancode));
+        }
         self.track_modifier_state(event.scancode, event.pressed);
 
         match (event.scancode, event.pressed) {
