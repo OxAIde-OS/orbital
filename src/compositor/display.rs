@@ -1,7 +1,7 @@
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::connector::{self, State};
 use drm::control::dumbbuffer::{DumbBuffer, DumbMapping};
-use drm::control::{ClipRect, Device as _, crtc, framebuffer};
+use drm::control::{ClipRect, Device as _, ModeTypeFlags, crtc, framebuffer};
 use drm::{ClientCapability, Device as _, DriverCapability};
 use drm_ffi::DRM_PLANE_TYPE_CURSOR;
 use graphics_ipc::redox_uapi_exts::REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS;
@@ -29,7 +29,12 @@ impl V2DisplayMap {
         connector: connector::Handle,
         connector_info: connector::Info,
     ) -> io::Result<Self> {
-        let mode = connector_info.modes()[0];
+        let modes = connector_info.modes();
+        let &mode = modes
+            .iter()
+            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .or_else(|| modes.get(0))
+            .expect("Unable to get preferred mode");
         let (width, height) = mode.size();
 
         // FIXME do something smarter that avoids conflicts
@@ -61,7 +66,12 @@ impl V2DisplayMap {
     fn resize_if_necessary(&mut self, display_handle: &DrmHandle) -> io::Result<bool> {
         let connector_info = display_handle.get_connector(self.connector, true).unwrap();
 
-        let mode = connector_info.modes()[0];
+        let modes = connector_info.modes();
+        let &mode = modes
+            .iter()
+            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .or_else(|| modes.get(0))
+            .expect("Unable to get preferred mode");
         let (width, height) = mode.size();
 
         if (u32::from(width), u32::from(height)) == self.buffer.buffer().size() {
