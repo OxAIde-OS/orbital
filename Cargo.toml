@@ -24,14 +24,11 @@ plain = "0.2"
 serde = "1"
 serde_derive = "1"
 thiserror = "2.0.12"
-toml = "0.7"
+toml = "1.2"
 # Downgrade due to improper x86 CPU feature detection
 ab_glyph_rasterizer = "=0.1.5"
 redox_event = "0.4.8"
-smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend"], optional = true }
-
-[patch."crates-io" ]
-libc = { git = "https://github.com/redox-os/liblibc", branch = "redox-0.2.186" }
+smithay = { version = "0.7.1", default-features = false, features = ["wayland_frontend"], optional = true }
 
 [features]
 default = ["wayland"]
