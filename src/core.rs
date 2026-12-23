@@ -280,6 +280,13 @@ impl Orbital {
                                     self.on_close(id);
                                     continue;
                                 }
+                                // B2: a client sends its dma-buf fd with sendfd; it must be answered
+                                // (silently dropping it left the client blocked forever).
+                                RequestKind::SendFd(req) => {
+                                    let res = SchemeSync::on_sendfd(&mut self, &req);
+                                    octx(self.scheme_write(Response::new(res, req)), "scheme_write(sendfd response)")?;
+                                    continue;
+                                }
                                 // TODO: faster than search?
                                 RequestKind::Cancellation(req) => {
                                     if let Some(idx) = self
