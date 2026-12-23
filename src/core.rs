@@ -553,14 +553,15 @@ impl SchemeSync for Orbital {
                     }
                     Ok(buf.len())
                 }
-                // B2 dma-buf windows. "B,slot,w,h,fourcc,stride,offset,modifier" announces a buffer whose
-                // fd follows as a sendfd on this handle; "R" drops all buffers; "P,slot,alpha" presents one.
-                "B" | "R" | "P" => {
+                // B2 dma-buf windows, "X,<cmd>": "X,B,slot,w,h,fourcc,stride,offset,modifier" announces a buffer
+                // whose fd follows as a sendfd on this handle; "X,R" drops all buffers; "X,P,slot,alpha" presents one.
+                "X" => {
                     if !self.handler.gpu_active() {
                         return Err(syscall::Error::new(ENOSYS));
                     }
-                    let num: Vec<u64> = data.split(',').map(|v| v.trim().parse().unwrap_or(u64::MAX)).collect();
-                    match (kind, num.as_slice()) {
+                    let (sub, rest) = data.split_once(',').unwrap_or((data, ""));
+                    let num: Vec<u64> = rest.split(',').filter(|v| !v.is_empty()).map(|v| v.trim().parse().unwrap_or(u64::MAX)).collect();
+                    match (sub, num.as_slice()) {
                         ("B", &[slot, w, h, fourcc, stride, offset, modifier])
                             if slot < 8 && w > 0 && h > 0 && w < 16384 && h < 16384 && fourcc < u64::from(u32::MAX) && stride < u64::from(u32::MAX) && offset < u64::from(u32::MAX) =>
                         {

@@ -9,7 +9,7 @@ use log::{error, info, warn};
 use orbclient::image::Image;
 use orbclient::rect::{Rect, RectEdge};
 use orbclient::*;
-use syscall::error::{EBADF, Error, Result};
+use syscall::error::{EBADF, EINVAL, Error, Result};
 
 use crate::compositor::{Compositor, SCALE_BASELINE};
 use crate::config::Config;
