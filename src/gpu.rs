@@ -58,6 +58,7 @@ const GL_FLOAT: u32 = 0x1406;
 const GL_TRIANGLE_STRIP: u32 = 0x0005;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_ONE: u32 = 1;
 const GL_SRC_ALPHA: u32 = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
@@ -134,6 +135,7 @@ fns!(Gl {
     glEnableVertexAttribArray: fn(u32);
     glDrawArrays: fn(u32, i32, i32);
     glViewport: fn(i32, i32, i32, i32);
+    glScissor: fn(i32, i32, i32, i32);
     glClearColor: fn(f32, f32, f32, f32);
     glClear: fn(u32);
     glEnable: fn(u32);
@@ -221,6 +223,9 @@ pub struct Gpu {
     pub renderer: String,
     /// Windows drawn in the current frame (diagnostics).
     pub drawn: u32,
+    /// Damage-limited drawing: the next `begin` clears and draws only inside this rectangle
+    /// (x, y, w, h in output pixels). The compositor clears it again before the mirrors.
+    pub scissor: Option<(i32, i32, i32, i32)>,
 }
 
 unsafe fn dlopen(name: &CStr) -> Ptr {
@@ -323,6 +328,7 @@ impl Gpu {
                 dmabufs: HashMap::new(),
                 keyed: HashMap::new(),
                 current: 0,
+                scissor: None,
                 renderer,
                 drawn: 0,
             })
@@ -404,6 +410,13 @@ impl Gpu {
         unsafe {
             (gl.glBindFramebuffer)(GL_FRAMEBUFFER, o.fbo);
             (gl.glViewport)(0, 0, o.w as i32, o.h as i32);
+            match self.scissor {
+                Some((x, y, w, h)) => {
+                    (gl.glEnable)(GL_SCISSOR_TEST);
+                    (gl.glScissor)(x, y, w, h);
+                }
+                None => (gl.glDisable)(GL_SCISSOR_TEST),
+            }
             (gl.glUniform2f)(self.u_screen, o.w as f32, o.h as f32);
             let c = bg.data;
             (gl.glClearColor)(

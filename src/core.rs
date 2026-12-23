@@ -76,6 +76,8 @@ pub struct Orbital {
     /// B2: `X,P` presents whose reply waits for the frame that shows them (the client's throttle and
     /// the signal that the previous buffer is free).
     pending_present: Vec<(OpWrite, usize)>,
+    /// A present was answered but its frame is not drawn yet: the next one waits for the draw.
+    present_unshown: bool,
 
     /// Handle to "/scheme/input/consumer" to receive input events.
     input: ConsumerHandle,
@@ -172,6 +174,7 @@ impl Orbital {
 
             handler,
             pending_present: Vec::new(),
+            present_unshown: false,
             handles: HashMap::new(),
             dmabuf_meta: HashMap::new(),
             next_id: 0,
@@ -320,7 +323,13 @@ impl Orbital {
                             let op = match op {
                                 Op::Write(w) if w.buf().starts_with(b"X,P,") => {
                                     match self.write(w.fd, w.buf(), w.offset, w.flags, &caller_ctx) {
-                                        Ok(n) => self.pending_present.push((w, n)),
+                                        // One frame in flight: answer now unless the previous present is
+                                        // still undrawn (then the reply waits for that draw).
+                                        Ok(n) if self.present_unshown => self.pending_present.push((w, n)),
+                                        Ok(n) => {
+                                            self.present_unshown = true;
+                                            octx(self.scheme_write(Response::new(Ok(n), w)), "scheme_write(present)")?;
+                                        }
                                         Err(e) => octx(self.scheme_write(Response::new(Err(e), w)), "scheme_write(present error)")?,
                                     }
                                     continue;
@@ -859,6 +868,7 @@ impl Orbital {
         self.handler.redraw();
         // The frame that shows the presented buffers is drawn (and finished: gpu.end() is a glFinish):
         // answer the presents, which tells the clients the previous buffer is free.
+        self.present_unshown = false;
         for (w, n) in std::mem::take(&mut self.pending_present) {
             self.scheme_write(Response::new(Ok(n), w))?;
         }

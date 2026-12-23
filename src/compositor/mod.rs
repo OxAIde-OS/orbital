@@ -43,6 +43,10 @@ pub struct Compositor {
     gpu_ms: (f64, f64, f64, Option<std::time::Instant>),
     /// Which of the two screen buffers is on the display.
     gpu_front: usize,
+    /// Damage each of the two GPU buffers has not seen yet (it holds an older frame): a frame
+    /// redraws its own damage plus what its target buffer missed.
+    gpu_missed: [Option<Rect>; 2],
+    gpu_damage: bool,
     scale: u32,
     factored_scale: u32,
 
@@ -106,6 +110,8 @@ impl Compositor {
             gpu_frames: 0,
             gpu_ms: (0.0, 0.0, 0.0, None),
             gpu_front: 0,
+            gpu_missed: [None, None],
+            gpu_damage: true,
             scale,
             factored_scale,
 
@@ -203,6 +209,7 @@ impl Compositor {
         self.gpu_fbs = fbs;
         self._gpu_bufs = bufs;
         self.gpu_front = 1;
+        self.gpu_missed = [Some(screen), Some(screen)];
         self.gpu_cursor_changed = true;
         self.redraws = vec![screen];
     }
@@ -278,6 +285,18 @@ impl Compositor {
         if let Some(prev) = self.gpu_ms.3 {
             self.gpu_ms.2 += t_start.duration_since(prev).as_secs_f64() * 1000.0;
         }
+        // Damage-limited frame: only this frame's damage plus what the target buffer missed.
+        if self.gpu_frames % 60 == 0 {
+            self.gpu_damage = !std::path::Path::new("/tmp/orbital-nodamage").exists();
+        }
+        let local = Rect::new(total.left() - origin.0, total.top() - origin.1, total.width() as u32, total.height() as u32);
+        let mut dmg = self.gpu_missed[back].map_or(local, |m| m.container(&local));
+        let (sw, sh) = (screen.width() as i32, screen.height() as i32);
+        let (x0, y0) = (dmg.left().max(0), dmg.top().max(0));
+        let (x1, y1) = (dmg.right().min(sw), dmg.bottom().min(sh));
+        dmg = Rect::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
+        let full = !self.gpu_damage || (dmg.width() as i32 >= sw && dmg.height() as i32 >= sh);
+        gpu.scissor = if full || dmg.is_empty() { None } else { Some((dmg.left(), dmg.top(), dmg.width() as i32, dmg.height() as i32)) };
         gpu.begin(back, background);
         draw(gpu, origin);
         if !self.hw_cursor {
@@ -291,6 +310,10 @@ impl Compositor {
             );
         }
         gpu.end();
+        gpu.scissor = None;
+        // The buffer just drawn is current; the other one missed this frame's damage.
+        self.gpu_missed[back] = None;
+        self.gpu_missed[1 - back] = Some(self.gpu_missed[1 - back].map_or(local, |m| m.container(&local)));
         if let Some(st) = self.stream.as_mut() {
             if st.due() {
                 let (w, h) = (screen.width(), screen.height());
