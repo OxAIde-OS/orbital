@@ -47,6 +47,8 @@ pub struct Compositor {
     /// redraws its own damage plus what its target buffer missed.
     gpu_missed: [Option<Rect>; 2],
     gpu_damage: bool,
+    mirror_last: Instant,
+    mirror_ms: f64,
     scale: u32,
     factored_scale: u32,
 
@@ -112,6 +114,8 @@ impl Compositor {
             gpu_front: 0,
             gpu_missed: [None, None],
             gpu_damage: true,
+            mirror_last: Instant::now(),
+            mirror_ms: 0.0,
             scale,
             factored_scale,
 
@@ -347,13 +351,22 @@ impl Compositor {
             let (d, f, g, _) = self.gpu_ms;
             crate::core::orbital_file(
                 "/tmp/orbital-gpu.log",
-                &format!("frame timing, last 100 frames avg: draw {:.1} ms, show_fb {:.1} ms, idle between frames {:.1} ms", d / 100.0, f / 100.0, g / 100.0),
+                &format!("frame timing, last 100 frames avg: draw {:.1} ms, show_fb {:.1} ms, mirrors {:.1} ms, idle between frames {:.1} ms", d / 100.0, f / 100.0, self.mirror_ms / 100.0, (g - self.mirror_ms).max(0.0) / 100.0),
             );
             self.gpu_ms = (0.0, 0.0, 0.0, self.gpu_ms.3);
+            self.mirror_ms = 0.0;
         }
         // The mirrors: the same scene with a software cursor, scaled to fit, or (crop mode)
         // a 1:1 window onto it that follows the latest damage.
-        if !self.mirrors.is_empty() {
+        // Mirrors are secondary displays that redraw the whole scene: at most every 33 ms, and a tiny
+        // follow-up frame brings them up to date when a frame was skipped.
+        let mirror_due = !self.gpu_damage || self.mirror_last.elapsed().as_millis() >= 33;
+        if !self.mirrors.is_empty() && !mirror_due {
+            self.redraws.push(Rect::new(0, 0, 1, 1));
+        }
+        let t_mirror = Instant::now();
+        if !self.mirrors.is_empty() && mirror_due {
+            self.mirror_last = t_mirror;
             let (sw, sh) = (screen.width(), screen.height());
             let handle = &self.displays.display_handle;
             let cursor_rect = self.cursor_rect();
@@ -409,6 +422,9 @@ impl Compositor {
                     m.front = mback;
                 }
             }
+        }
+        if !self.mirrors.is_empty() && mirror_due {
+            self.mirror_ms += t_mirror.elapsed().as_secs_f64() * 1000.0;
         }
         if let Some((drawn, (centre, err), (corner, _))) = probe {
             info!(
