@@ -39,6 +39,8 @@ pub struct Compositor {
     _gpu_bufs: Vec<std::os::fd::OwnedFd>,
     gpu_cursor_changed: bool,
     gpu_frames: u64,
+    /// Frame timing (ms accumulated per 100 frames): drawing the scene vs show_fb, logged to /tmp/orbital-gpu.log.
+    gpu_ms: (f64, f64, f64, Option<std::time::Instant>),
     /// Which of the two screen buffers is on the display.
     gpu_front: usize,
     scale: u32,
@@ -102,6 +104,7 @@ impl Compositor {
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
             gpu_frames: 0,
+            gpu_ms: (0.0, 0.0, 0.0, None),
             gpu_front: 0,
             scale,
             factored_scale,
@@ -271,6 +274,10 @@ impl Compositor {
         let Some(gpu) = self.gpu.as_mut() else { return };
         // Draw into the hidden buffer.
         let back = 1 - self.gpu_front;
+        let t_start = std::time::Instant::now();
+        if let Some(prev) = self.gpu_ms.3 {
+            self.gpu_ms.2 += t_start.duration_since(prev).as_secs_f64() * 1000.0;
+        }
         gpu.begin(back, background);
         draw(gpu, origin);
         if !self.hw_cursor {
@@ -304,9 +311,22 @@ impl Compositor {
         } else {
             None
         };
+        let t_drawn = std::time::Instant::now();
         let shown = self.displays.displays[0].show_fb(&self.displays.display_handle, self.gpu_fbs[back]);
         if shown.is_ok() {
             self.gpu_front = back;
+        }
+        let t_shown = std::time::Instant::now();
+        self.gpu_ms.0 += t_drawn.duration_since(t_start).as_secs_f64() * 1000.0;
+        self.gpu_ms.1 += t_shown.duration_since(t_drawn).as_secs_f64() * 1000.0;
+        self.gpu_ms.3 = Some(t_shown);
+        if n % 100 == 0 {
+            let (d, f, g, _) = self.gpu_ms;
+            crate::core::orbital_file(
+                "/tmp/orbital-gpu.log",
+                &format!("frame timing, last 100 frames avg: draw {:.1} ms, show_fb {:.1} ms, idle between frames {:.1} ms", d / 100.0, f / 100.0, g / 100.0),
+            );
+            self.gpu_ms = (0.0, 0.0, 0.0, self.gpu_ms.3);
         }
         // The mirrors: the same scene with a software cursor, scaled to fit, or (crop mode)
         // a 1:1 window onto it that follows the latest damage.
