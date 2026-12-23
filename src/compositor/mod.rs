@@ -49,6 +49,8 @@ pub struct Compositor {
     gpu_damage: bool,
     mirror_last: Instant,
     mirror_ms: f64,
+    mirror_show_ms: f64,
+    mirror_cost: f64,
     scale: u32,
     factored_scale: u32,
 
@@ -116,6 +118,8 @@ impl Compositor {
             gpu_damage: true,
             mirror_last: Instant::now(),
             mirror_ms: 0.0,
+            mirror_show_ms: 0.0,
+            mirror_cost: 0.0,
             scale,
             factored_scale,
 
@@ -351,16 +355,20 @@ impl Compositor {
             let (d, f, g, _) = self.gpu_ms;
             crate::core::orbital_file(
                 "/tmp/orbital-gpu.log",
-                &format!("frame timing, last 100 frames avg: draw {:.1} ms, show_fb {:.1} ms, mirrors {:.1} ms, idle between frames {:.1} ms", d / 100.0, f / 100.0, self.mirror_ms / 100.0, (g - self.mirror_ms).max(0.0) / 100.0),
+                &format!("frame timing, last 100 frames avg: draw {:.1} ms, show_fb {:.1} ms, mirrors {:.1} ms (of which show {:.1}), idle between frames {:.1} ms", d / 100.0, f / 100.0, self.mirror_ms / 100.0, self.mirror_show_ms / 100.0, (g - self.mirror_ms).max(0.0) / 100.0),
             );
             self.gpu_ms = (0.0, 0.0, 0.0, self.gpu_ms.3);
             self.mirror_ms = 0.0;
+            self.mirror_show_ms = 0.0;
         }
         // The mirrors: the same scene with a software cursor, scaled to fit, or (crop mode)
         // a 1:1 window onto it that follows the latest damage.
         // Mirrors are secondary displays that redraw the whole scene: at most every 33 ms, and a tiny
         // follow-up frame brings them up to date when a frame was skipped.
-        let mirror_due = !self.gpu_damage || self.mirror_last.elapsed().as_millis() >= 33;
+        // A mirror frame costs ~25 ms (draw + a blocking flip on its own display): spend at most ~40% of
+        // the time on it, so the primary display keeps its frame rate.
+        let mirror_due = !self.gpu_damage || self.mirror_last.elapsed().as_secs_f64() * 1000.0 >= (2.5 * self.mirror_cost).max(33.0);
+        let mut mshow_ms = 0.0f64;
         if !self.mirrors.is_empty() && !mirror_due {
             self.redraws.push(Rect::new(0, 0, 1, 1));
         }
@@ -411,7 +419,9 @@ impl Compositor {
                     gpu.fill(&r, red);
                 }
                 gpu.end();
+                let t_show = Instant::now();
                 let shown = m.out.show(handle, m.crtc, fb);
+                mshow_ms += t_show.elapsed().as_secs_f64() * 1000.0;
                 m.frames += 1;
                 if m.frames <= 3 || m.frames % 200 == 0 {
                     gnote!("mirror frame {}: out {} fb {:?} {}x{} crop {} -> {:?}", m.frames, idx, fb, sw, sh, crop, shown.as_ref().map(|_| ()));
@@ -424,7 +434,10 @@ impl Compositor {
             }
         }
         if !self.mirrors.is_empty() && mirror_due {
-            self.mirror_ms += t_mirror.elapsed().as_secs_f64() * 1000.0;
+            let cost = t_mirror.elapsed().as_secs_f64() * 1000.0;
+            self.mirror_ms += cost;
+            self.mirror_show_ms += mshow_ms;
+            self.mirror_cost = cost;
         }
         if let Some((drawn, (centre, err), (corner, _))) = probe {
             info!(
