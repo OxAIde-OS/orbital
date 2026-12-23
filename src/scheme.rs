@@ -196,6 +196,18 @@ impl OrbitalScheme {
         compositor.schedule(window.rect());
     }
 
+    /// A titled Back window (a nested compositor such as the COSMIC session) that has focus is stacked like a
+    /// Normal window, on top of the other Normal windows, so it can be typed into and raised by a click. It
+    /// drops back below them when focus moves on (Super+Tab brings the other windows forward again). Untitled
+    /// Back windows (the desktop background) never take part.
+    fn effective_zorder(window: &Window, focused: bool) -> WindowZOrder {
+        if focused && window.zorder == WindowZOrder::Back && !window.title.is_empty() {
+            WindowZOrder::Normal
+        } else {
+            window.zorder
+        }
+    }
+
     fn focus(&mut self, id: WindowId, focused: bool) {
         if let Some(window) = self.windows.get_mut(&id) {
             Self::update_window(&mut self.compositor, window, |_compositor, window| {
@@ -568,8 +580,11 @@ impl OrbitalScheme {
 
     pub(crate) fn redraw(&mut self) {
         self.fps_widget.start_measure();
-        self.order
-            .rezbuffer(&|id| self.windows.get(&id).unwrap().zorder);
+        let focused = self.order.focused();
+        self.order.rezbuffer(&|id| {
+            let window = self.windows.get(&id).unwrap();
+            Self::effective_zorder(window, focused == Some(id))
+        });
 
         let popup_owned;
         let popup_lazy;
@@ -1610,7 +1625,8 @@ impl OrbitalScheme {
             }
 
             // Reorder windows
-            if self.windows.get(&focus).unwrap().zorder != WindowZOrder::Back {
+            let focus_window = self.windows.get(&focus).unwrap();
+            if focus_window.zorder != WindowZOrder::Back || !focus_window.title.is_empty() {
                 // Transfer focus if a front or normal window
                 self.order.make_focused(focus);
             }
@@ -1790,8 +1806,11 @@ impl OrbitalScheme {
     }
 
     fn event(&mut self, event_union: Event) {
-        self.order
-            .rezbuffer(&|id| self.windows.get(&id).unwrap().zorder);
+        let focused = self.order.focused();
+        self.order.rezbuffer(&|id| {
+            let window = self.windows.get(&id).unwrap();
+            Self::effective_zorder(window, focused == Some(id))
+        });
 
         match event_union.to_option() {
             EventOption::Key(event) => self.key_event(event),
