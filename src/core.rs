@@ -15,7 +15,7 @@ use log::error;
 use orbclient::{Color, Event, WindowDragKind, WindowFlags, rect::Rect};
 use redox_scheme::{
     CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket,
-    scheme::{IntoTag, Op, OpRead, SchemeState, SchemeSync, register_scheme_inner},
+    scheme::{IntoTag, Op, OpRead, OpWrite, SchemeState, SchemeSync, register_scheme_inner},
 };
 use syscall::EVENT_READ;
 use syscall::{
@@ -73,6 +73,9 @@ struct DmabufMeta {
 pub struct Orbital {
     scheme: Socket,
     delayed: VecDeque<(CallerCtx, OpRead)>,
+    /// B2: `X,P` presents whose reply waits for the frame that shows them (the client's throttle and
+    /// the signal that the previous buffer is free).
+    pending_present: Vec<(OpWrite, usize)>,
 
     /// Handle to "/scheme/input/consumer" to receive input events.
     input: ConsumerHandle,
@@ -168,6 +171,7 @@ impl Orbital {
             input: input_handle,
 
             handler,
+            pending_present: Vec::new(),
             handles: HashMap::new(),
             dmabuf_meta: HashMap::new(),
             next_id: 0,
@@ -312,6 +316,16 @@ impl Orbital {
                                     octx(self.scheme_write(Response::err(EOPNOTSUPP, req)), "scheme_write(EOPNOTSUPP)")?;
                                     continue;
                                 }
+                            };
+                            let op = match op {
+                                Op::Write(w) if w.buf().starts_with(b"X,P,") => {
+                                    match self.write(w.fd, w.buf(), w.offset, w.flags, &caller_ctx) {
+                                        Ok(n) => self.pending_present.push((w, n)),
+                                        Err(e) => octx(self.scheme_write(Response::new(Err(e), w)), "scheme_write(present error)")?,
+                                    }
+                                    continue;
+                                }
+                                op => op,
                             };
                             if let Op::Read(mut read_op) = op {
                                 let should_delay = self.should_delay(read_op.fd);
@@ -843,6 +857,11 @@ impl Orbital {
         self.handle_wayland_events();
 
         self.handler.redraw();
+        // The frame that shows the presented buffers is drawn (and finished: gpu.end() is a glFinish):
+        // answer the presents, which tells the clients the previous buffer is free.
+        for (w, n) in std::mem::take(&mut self.pending_present) {
+            self.scheme_write(Response::new(Ok(n), w))?;
+        }
         Ok(())
     }
 }
