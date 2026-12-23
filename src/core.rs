@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{self, Write},
     mem,
-    os::unix::io::AsRawFd,
+    os::unix::io::{AsRawFd, FromRawFd},
     rc::Rc,
     slice,
     str::{self, FromStr},
@@ -19,7 +19,7 @@ use redox_scheme::{
 };
 use syscall::EVENT_READ;
 use syscall::{
-    EACCES, EAGAIN, EBADF, ECANCELED, EINVAL, EOPNOTSUPP, EWOULDBLOCK, flag::EventFlags,
+    EACCES, EAGAIN, EBADF, ECANCELED, EINVAL, ENOSYS, EOPNOTSUPP, EWOULDBLOCK, flag::EventFlags,
     schemev2::NewFdFlags,
 };
 
@@ -59,6 +59,17 @@ enum Handle {
     Clipboard(WindowId),
 }
 
+#[derive(Clone, Copy)]
+struct DmabufMeta {
+    slot: usize,
+    w: u32,
+    h: u32,
+    fourcc: u32,
+    stride: u32,
+    offset: u32,
+    modifier: u64,
+}
+
 pub struct Orbital {
     scheme: Socket,
     delayed: VecDeque<(CallerCtx, OpRead)>,
@@ -68,6 +79,8 @@ pub struct Orbital {
 
     pub(crate) handler: OrbitalScheme,
     handles: HashMap<usize, Handle>,
+    /// B2: layout announced by a `B` write, consumed by the sendfd that follows (per handle).
+    dmabuf_meta: HashMap<usize, DmabufMeta>,
     next_id: usize,
     #[cfg(feature = "wayland")]
     pub(crate) wayland: crate::wayland::WaylandState,
@@ -156,6 +169,7 @@ impl Orbital {
 
             handler,
             handles: HashMap::new(),
+            dmabuf_meta: HashMap::new(),
             next_id: 0,
             #[cfg(feature = "wayland")]
             wayland: wayland,
@@ -489,6 +503,7 @@ impl SchemeSync for Orbital {
         let Some(handle) = self.handles.get(&id) else {
             return Err(syscall::Error::new(EBADF));
         };
+        let hid = id;
         //TODO: implement better clipboard mechanism
         let id = match *handle {
             Handle::Clipboard(id) => return self.handler.handle_clipboard_write(id, offset, buf),
@@ -537,6 +552,32 @@ impl SchemeSync for Orbital {
                         self.handler.handle_window_set_flag(id, flag, value)?;
                     }
                     Ok(buf.len())
+                }
+                // B2 dma-buf windows. "B,slot,w,h,fourcc,stride,offset,modifier" announces a buffer whose
+                // fd follows as a sendfd on this handle; "R" drops all buffers; "P,slot,alpha" presents one.
+                "B" | "R" | "P" => {
+                    if !self.handler.gpu_active() {
+                        return Err(syscall::Error::new(ENOSYS));
+                    }
+                    let num: Vec<u64> = data.split(',').map(|v| v.trim().parse().unwrap_or(u64::MAX)).collect();
+                    match (kind, num.as_slice()) {
+                        ("B", &[slot, w, h, fourcc, stride, offset, modifier])
+                            if slot < 8 && w > 0 && h > 0 && w < 16384 && h < 16384 && fourcc < u64::from(u32::MAX) && stride < u64::from(u32::MAX) && offset < u64::from(u32::MAX) =>
+                        {
+                            self.dmabuf_meta.insert(hid, DmabufMeta { slot: slot as usize, w: w as u32, h: h as u32, fourcc: fourcc as u32, stride: stride as u32, offset: offset as u32, modifier });
+                            Ok(buf.len())
+                        }
+                        ("R", _) => {
+                            self.dmabuf_meta.remove(&hid);
+                            self.handler.handle_window_dmabuf_reset(id)?;
+                            Ok(buf.len())
+                        }
+                        ("P", &[slot, alpha]) if slot < 8 => {
+                            self.handler.handle_window_dmabuf_present(id, slot as usize, alpha != 0)?;
+                            Ok(buf.len())
+                        }
+                        _ => Err(syscall::Error::new(EINVAL)),
+                    }
                 }
                 "M" => match data {
                     "C,0" => {
@@ -701,6 +742,31 @@ impl SchemeSync for Orbital {
 
         Ok(data.as_mut_ptr() as usize)
     }
+    fn on_sendfd(&mut self, sendfd_request: &redox_scheme::SendFdRequest) -> syscall::Result<usize> {
+        let hid = sendfd_request.id();
+        let Some(&Handle::Window(id)) = self.handles.get(&hid) else {
+            return Err(syscall::Error::new(EBADF));
+        };
+        let Some(meta) = self.dmabuf_meta.remove(&hid) else {
+            return Err(syscall::Error::new(EINVAL));
+        };
+        let mut fds = [usize::MAX];
+        sendfd_request.obtain_fd(&self.scheme, syscall::FobtainFdFlags::empty(), &mut fds)?;
+        // Close the received fd once the import is done (EGL dups what it keeps).
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0] as i32) };
+        self.handler.handle_window_dmabuf_attach(
+            id,
+            meta.slot,
+            std::os::fd::AsRawFd::as_raw_fd(&owned),
+            meta.w,
+            meta.h,
+            meta.fourcc,
+            meta.stride,
+            meta.offset,
+            meta.modifier,
+        )?;
+        Ok(1)
+    }
     fn munmap(
         &mut self,
         id: usize,
@@ -731,13 +797,17 @@ impl Orbital {
     }
 
     fn on_close(&mut self, id: usize) {
+        let hid_closed = id;
         let Some(handle) = self.handles.remove(&id) else {
             return;
         };
         //TODO: implement better clipboard mechanism
         match handle {
             Handle::Clipboard(_id) => {}
-            Handle::Window(id) => self.handler.handle_window_close(id),
+            Handle::Window(id) => {
+                self.dmabuf_meta.remove(&hid_closed);
+                self.handler.handle_window_close(id)
+            }
             Handle::SchemeRoot | Handle::DisplaySize(_) => {}
         };
     }

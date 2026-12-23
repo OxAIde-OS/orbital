@@ -96,6 +96,7 @@ fns!(Egl {
     eglMakeCurrent: fn(Ptr, Ptr, Ptr, Ptr) -> u32;
     eglGetError: fn() -> i32;
     eglCreateImageKHR: fn(Ptr, Ptr, u32, Ptr, *const i32) -> Ptr;
+    eglDestroyImageKHR: fn(Ptr, Ptr) -> u32;
 });
 
 fns!(Gl {
@@ -113,6 +114,7 @@ fns!(Gl {
     glGenRenderbuffers: fn(i32, *mut u32);
     glBindRenderbuffer: fn(u32, u32);
     glEGLImageTargetRenderbufferStorageOES: fn(u32, Ptr);
+    glEGLImageTargetTexture2DOES: fn(u32, Ptr);
     glCreateShader: fn(u32) -> u32;
     glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
     glCompileShader: fn(u32);
@@ -188,6 +190,12 @@ struct Tex {
     h: u32,
 }
 
+/// A client's dma-buf slot imported as a texture (B2: zero-copy window contents).
+struct DmabufTex {
+    image: Ptr,
+    tex: u32,
+}
+
 struct Output {
     w: u32,
     h: u32,
@@ -206,6 +214,8 @@ pub struct Gpu {
     u_color: i32,
     outputs: Vec<Output>,
     windows: HashMap<usize, Tex>,
+    /// (window id, slot) -> imported client buffer.
+    dmabufs: HashMap<(usize, usize), DmabufTex>,
     keyed: HashMap<Key, Tex>,
     current: usize,
     pub renderer: String,
@@ -310,6 +320,7 @@ impl Gpu {
                 u_color,
                 outputs: Vec::new(),
                 windows: HashMap::new(),
+                dmabufs: HashMap::new(),
                 keyed: HashMap::new(),
                 current: 0,
                 renderer,
@@ -553,8 +564,82 @@ impl Gpu {
         self.keyed.contains_key(&key)
     }
 
+    /// Import a client's dma-buf (window `win`, buffer slot `slot`) as a texture. The fd is
+    /// only borrowed: EGL dups what it needs. Replaces what the slot held before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_dmabuf(&mut self, win: usize, slot: usize, fd: RawFd, w: u32, h: u32, fourcc: u32, stride: u32, offset: u32, modifier: u64) -> Result<(), String> {
+        self.drop_dmabuf(win, slot);
+        unsafe {
+            let attrs = [
+                EGL_WIDTH, w as i32, EGL_HEIGHT, h as i32,
+                EGL_LINUX_DRM_FOURCC_EXT, fourcc as i32,
+                EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT, offset as i32,
+                EGL_DMA_BUF_PLANE0_PITCH_EXT, stride as i32,
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (modifier & 0xffff_ffff) as i32,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (modifier >> 32) as i32,
+                EGL_NONE,
+            ];
+            let image = (self.egl.eglCreateImageKHR)(self.dpy, std::ptr::null_mut(), EGL_LINUX_DMA_BUF_EXT, std::ptr::null_mut(), attrs.as_ptr());
+            if image.is_null() {
+                return Err(format!("window dma-buf EGLImage: {:#x}", (self.egl.eglGetError)()));
+            }
+            let gl = &self.gl;
+            let mut tex = 0;
+            (gl.glGenTextures)(1, &mut tex);
+            (gl.glBindTexture)(GL_TEXTURE_2D, tex);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.glEGLImageTargetTexture2DOES)(GL_TEXTURE_2D, image);
+            let err = (gl.glGetError)();
+            if err != 0 {
+                (gl.glDeleteTextures)(1, &tex);
+                (self.egl.eglDestroyImageKHR)(self.dpy, image);
+                return Err(format!("window dma-buf texture: GL error {err:#x}"));
+            }
+            self.dmabufs.insert((win, slot), DmabufTex { image, tex });
+        }
+        Ok(())
+    }
+
+    fn drop_dmabuf(&mut self, win: usize, slot: usize) {
+        if let Some(d) = self.dmabufs.remove(&(win, slot)) {
+            unsafe {
+                (self.gl.glDeleteTextures)(1, &d.tex);
+                (self.egl.eglDestroyImageKHR)(self.dpy, d.image);
+            }
+        }
+    }
+
+    /// Drop all of a window's imported buffers (window closed or re-attaching after a resize).
+    pub fn drop_dmabufs(&mut self, win: usize) {
+        let slots: Vec<usize> = self.dmabufs.keys().filter(|k| k.0 == win).map(|k| k.1).collect();
+        for slot in slots {
+            self.drop_dmabuf(win, slot);
+        }
+    }
+
+    pub fn has_dmabuf(&self, win: usize, slot: usize) -> bool {
+        self.dmabufs.contains_key(&(win, slot))
+    }
+
+    /// Draw the window's imported buffer `slot` at `dst`; false when the slot is not attached.
+    pub fn window_dmabuf(&mut self, win: usize, slot: usize, dst: &Rect, opaque: bool) -> bool {
+        let Some(d) = self.dmabufs.get(&(win, slot)) else { return false };
+        self.drawn += 1;
+        unsafe {
+            (self.gl.glBindTexture)(GL_TEXTURE_2D, d.tex);
+            if opaque { (self.gl.glDisable)(GL_BLEND) } else { (self.gl.glEnable)(GL_BLEND) }
+        }
+        self.quad(dst, if opaque { 2 } else { 0 });
+        true
+    }
+
     /// A window went away: drop its textures.
     pub fn forget_window(&mut self, id: usize) {
+        self.drop_dmabufs(id);
         for tex in [self.windows.remove(&id), self.keyed.remove(&Key::Chrome(id))].into_iter().flatten() {
             unsafe { (self.gl.glDeleteTextures)(1, &tex.id) };
         }

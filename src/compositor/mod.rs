@@ -228,6 +228,21 @@ impl Compositor {
         self.gpu.is_some()
     }
 
+    /// Import a client's dma-buf for window `win` (B2). Errors when there is no GPU compositor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_dmabuf(&mut self, win: usize, slot: usize, fd: std::os::fd::RawFd, w: u32, h: u32, fourcc: u32, stride: u32, offset: u32, modifier: u64) -> Result<(), String> {
+        match self.gpu.as_mut() {
+            Some(gpu) => gpu.attach_dmabuf(win, slot, fd, w, h, fourcc, stride, offset, modifier),
+            None => Err("no GPU compositor".into()),
+        }
+    }
+
+    pub fn drop_dmabufs(&mut self, win: usize) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.drop_dmabufs(win);
+        }
+    }
+
     /// A window is gone: free its GPU textures.
     pub fn forget_window(&mut self, id: usize) {
         if let Some(gpu) = self.gpu.as_mut() {
