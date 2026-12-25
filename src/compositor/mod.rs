@@ -15,7 +15,13 @@ use self::display::{Displays, ExtraOutput};
 
 pub(crate) use self::display::{Display, SCALE_BASELINE};
 
-/// An extra output (mini DP) showing the primary display scaled, double-buffered.
+/// Screen buffers rotated per GPU output. The display driver queues a page
+/// flip and returns, so the buffer just shown may still be scanned out, and
+/// the one shown before it is only free once that flip has completed (the
+/// next show waits for it): drawing into the third can never hit either.
+const SCREEN_BUFS: usize = 3;
+
+/// An extra output (mini DP) showing the primary display scaled, triple-buffered.
 struct Mirror {
     out: ExtraOutput,
     crtc: drm::control::crtc::Handle,
@@ -139,15 +145,16 @@ impl Compositor {
                 return;
             }
         };
-        // Two screen buffers: each frame is drawn into the hidden one, which
-        // then replaces the shown one in one step (no half-drawn frames).
+        // Screen buffers (SCREEN_BUFS): each frame is drawn into one that is neither
+        // shown nor queued to be, which then replaces the shown one in one step
+        // (no half-drawn frames).
         let handle = &self.displays.display_handle;
         let display = &mut self.displays.displays[0];
         let screen = display.screen_rect();
         let mut fbs = Vec::new();
         let mut bufs = Vec::new();
         let mut bufs_keep: Vec<std::os::fd::OwnedFd> = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..SCREEN_BUFS {
             let result = gpu.add_output(screen.width(), screen.height()).and_then(|(_, fd, pitch)| {
                 let fb = display
                     .import_dmabuf(handle, std::os::fd::AsFd::as_fd(&fd), pitch)
@@ -168,7 +175,7 @@ impl Compositor {
                 }
             }
         }
-        gnote!("GPU compositing on {} ({}x{}), double-buffered: fbs {:?}", gpu.renderer, screen.width(), screen.height(), fbs);
+        gnote!("GPU compositing on {} ({}x{}), {SCREEN_BUFS}-buffered: fbs {:?}", gpu.renderer, screen.width(), screen.height(), fbs);
         // Mirror the other connected outputs (mini DP) on their own CRTCs.
         let mut taken = vec![self.displays.displays[0].crtc()];
         self.mirrors.clear();
@@ -177,7 +184,7 @@ impl Compositor {
             let built = (|| -> Result<Mirror, String> {
                 let crtc = out.pick_crtc(handle, &taken).map_err(|e| e.to_string())?;
                 let mut bufs = Vec::new();
-                for _ in 0..2 {
+                for _ in 0..SCREEN_BUFS {
                     let (idx, fd, pitch) = gpu.add_output(w, h)?;
                     let fb = out.import_dmabuf(handle, std::os::fd::AsFd::as_fd(&fd), pitch).map_err(|e| format!("import: {e}"))?;
                     bufs.push((idx, fb));
@@ -255,7 +262,7 @@ impl Compositor {
         let changed = std::mem::replace(&mut self.gpu_cursor_changed, false);
         let Some(gpu) = self.gpu.as_mut() else { return };
         // Draw into the hidden buffer.
-        let back = 1 - self.gpu_front;
+        let back = (self.gpu_front + 1) % SCREEN_BUFS;
         gpu.begin(back, background);
         draw(gpu, origin);
         if !self.hw_cursor {
@@ -306,7 +313,7 @@ impl Compositor {
             let crop = self.mirror_crop;
             let center = self.mirror_off;
             for m in self.mirrors.iter_mut() {
-                let mback = 1 - m.front;
+                let mback = (m.front + 1) % SCREEN_BUFS;
                 let (idx, fb) = m.bufs[mback];
                 let Some(gpu) = self.gpu.as_mut() else { break };
                 let (ow, oh) = m.out.size();
