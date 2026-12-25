@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{self, Write},
     mem,
-    os::unix::io::AsRawFd,
+    os::unix::io::{AsRawFd, FromRawFd},
     rc::Rc,
     slice,
     str::{self, FromStr},
@@ -15,11 +15,11 @@ use log::error;
 use orbclient::{Color, Event, WindowDragKind, WindowFlags, rect::Rect};
 use redox_scheme::{
     CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket,
-    scheme::{IntoTag, Op, OpRead, SchemeState, SchemeSync, register_scheme_inner},
+    scheme::{IntoTag, Op, OpRead, OpWrite, SchemeState, SchemeSync, register_scheme_inner},
 };
 use syscall::EVENT_READ;
 use syscall::{
-    EACCES, EAGAIN, EBADF, ECANCELED, EINVAL, EOPNOTSUPP, EWOULDBLOCK, flag::EventFlags,
+    EACCES, EAGAIN, EBADF, ECANCELED, EINVAL, ENOSYS, EOPNOTSUPP, EWOULDBLOCK, flag::EventFlags,
     schemev2::NewFdFlags,
 };
 
@@ -59,15 +59,33 @@ enum Handle {
     Clipboard(WindowId),
 }
 
+#[derive(Clone, Copy)]
+struct DmabufMeta {
+    slot: usize,
+    w: u32,
+    h: u32,
+    fourcc: u32,
+    stride: u32,
+    offset: u32,
+    modifier: u64,
+}
+
 pub struct Orbital {
     scheme: Socket,
     delayed: VecDeque<(CallerCtx, OpRead)>,
+    /// B2: `X,P` presents whose reply waits for the frame that shows them (the client's throttle and
+    /// the signal that the previous buffer is free).
+    pending_present: Vec<(OpWrite, usize)>,
+    /// A present was answered but its frame is not drawn yet: the next one waits for the draw.
+    present_unshown: bool,
 
     /// Handle to "/scheme/input/consumer" to receive input events.
     input: ConsumerHandle,
 
     pub(crate) handler: OrbitalScheme,
     handles: HashMap<usize, Handle>,
+    /// B2: layout announced by a `B` write, consumed by the sendfd that follows (per handle).
+    dmabuf_meta: HashMap<usize, DmabufMeta>,
     next_id: usize,
     #[cfg(feature = "wayland")]
     pub(crate) wayland: crate::wayland::WaylandState,
@@ -155,7 +173,10 @@ impl Orbital {
             input: input_handle,
 
             handler,
+            pending_present: Vec::new(),
+            present_unshown: false,
             handles: HashMap::new(),
+            dmabuf_meta: HashMap::new(),
             next_id: 0,
             #[cfg(feature = "wayland")]
             wayland: wayland,
@@ -266,6 +287,13 @@ impl Orbital {
                                     self.on_close(id);
                                     continue;
                                 }
+                                // B2: a client sends its dma-buf fd with sendfd; it must be answered
+                                // (silently dropping it left the client blocked forever).
+                                RequestKind::SendFd(req) => {
+                                    let res = SchemeSync::on_sendfd(&mut self, &req);
+                                    octx(self.scheme_write(Response::new(res, req)), "scheme_write(sendfd response)")?;
+                                    continue;
+                                }
                                 // TODO: faster than search?
                                 RequestKind::Cancellation(req) => {
                                     if let Some(idx) = self
@@ -291,6 +319,22 @@ impl Orbital {
                                     octx(self.scheme_write(Response::err(EOPNOTSUPP, req)), "scheme_write(EOPNOTSUPP)")?;
                                     continue;
                                 }
+                            };
+                            let op = match op {
+                                Op::Write(w) if w.buf().starts_with(b"X,P,") => {
+                                    match self.write(w.fd, w.buf(), w.offset, w.flags, &caller_ctx) {
+                                        // One frame in flight: answer now unless the previous present is
+                                        // still undrawn (then the reply waits for that draw).
+                                        Ok(n) if self.present_unshown => self.pending_present.push((w, n)),
+                                        Ok(n) => {
+                                            self.present_unshown = true;
+                                            octx(self.scheme_write(Response::new(Ok(n), w)), "scheme_write(present)")?;
+                                        }
+                                        Err(e) => octx(self.scheme_write(Response::new(Err(e), w)), "scheme_write(present error)")?,
+                                    }
+                                    continue;
+                                }
+                                op => op,
                             };
                             if let Op::Read(mut read_op) = op {
                                 let should_delay = self.should_delay(read_op.fd);
@@ -489,6 +533,7 @@ impl SchemeSync for Orbital {
         let Some(handle) = self.handles.get(&id) else {
             return Err(syscall::Error::new(EBADF));
         };
+        let hid = id;
         //TODO: implement better clipboard mechanism
         let id = match *handle {
             Handle::Clipboard(id) => return self.handler.handle_clipboard_write(id, offset, buf),
@@ -537,6 +582,33 @@ impl SchemeSync for Orbital {
                         self.handler.handle_window_set_flag(id, flag, value)?;
                     }
                     Ok(buf.len())
+                }
+                // B2 dma-buf windows, "X,<cmd>": "X,B,slot,w,h,fourcc,stride,offset,modifier" announces a buffer
+                // whose fd follows as a sendfd on this handle; "X,R" drops all buffers; "X,P,slot,alpha" presents one.
+                "X" => {
+                    if !self.handler.gpu_active() {
+                        return Err(syscall::Error::new(ENOSYS));
+                    }
+                    let (sub, rest) = data.split_once(',').unwrap_or((data, ""));
+                    let num: Vec<u64> = rest.split(',').filter(|v| !v.is_empty()).map(|v| v.trim().parse().unwrap_or(u64::MAX)).collect();
+                    match (sub, num.as_slice()) {
+                        ("B", &[slot, w, h, fourcc, stride, offset, modifier])
+                            if slot < 8 && w > 0 && h > 0 && w < 16384 && h < 16384 && fourcc < u64::from(u32::MAX) && stride < u64::from(u32::MAX) && offset < u64::from(u32::MAX) =>
+                        {
+                            self.dmabuf_meta.insert(hid, DmabufMeta { slot: slot as usize, w: w as u32, h: h as u32, fourcc: fourcc as u32, stride: stride as u32, offset: offset as u32, modifier });
+                            Ok(buf.len())
+                        }
+                        ("R", _) => {
+                            self.dmabuf_meta.remove(&hid);
+                            self.handler.handle_window_dmabuf_reset(id)?;
+                            Ok(buf.len())
+                        }
+                        ("P", &[slot, alpha]) if slot < 8 => {
+                            self.handler.handle_window_dmabuf_present(id, slot as usize, alpha != 0)?;
+                            Ok(buf.len())
+                        }
+                        _ => Err(syscall::Error::new(EINVAL)),
+                    }
                 }
                 "M" => match data {
                     "C,0" => {
@@ -701,6 +773,31 @@ impl SchemeSync for Orbital {
 
         Ok(data.as_mut_ptr() as usize)
     }
+    fn on_sendfd(&mut self, sendfd_request: &redox_scheme::SendFdRequest) -> syscall::Result<usize> {
+        let hid = sendfd_request.id();
+        let Some(&Handle::Window(id)) = self.handles.get(&hid) else {
+            return Err(syscall::Error::new(EBADF));
+        };
+        let Some(meta) = self.dmabuf_meta.remove(&hid) else {
+            return Err(syscall::Error::new(EINVAL));
+        };
+        let mut fds = [usize::MAX];
+        sendfd_request.obtain_fd(&self.scheme, syscall::FobtainFdFlags::empty(), &mut fds)?;
+        // Close the received fd once the import is done (EGL dups what it keeps).
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0] as i32) };
+        self.handler.handle_window_dmabuf_attach(
+            id,
+            meta.slot,
+            std::os::fd::AsRawFd::as_raw_fd(&owned),
+            meta.w,
+            meta.h,
+            meta.fourcc,
+            meta.stride,
+            meta.offset,
+            meta.modifier,
+        )?;
+        Ok(1)
+    }
     fn munmap(
         &mut self,
         id: usize,
@@ -731,13 +828,17 @@ impl Orbital {
     }
 
     fn on_close(&mut self, id: usize) {
+        let hid_closed = id;
         let Some(handle) = self.handles.remove(&id) else {
             return;
         };
         //TODO: implement better clipboard mechanism
         match handle {
             Handle::Clipboard(_id) => {}
-            Handle::Window(id) => self.handler.handle_window_close(id),
+            Handle::Window(id) => {
+                self.dmabuf_meta.remove(&hid_closed);
+                self.handler.handle_window_close(id)
+            }
             Handle::SchemeRoot | Handle::DisplaySize(_) => {}
         };
     }
@@ -765,6 +866,12 @@ impl Orbital {
         self.handle_wayland_events();
 
         self.handler.redraw();
+        // The frame that shows the presented buffers is drawn (and finished: gpu.end() is a glFinish):
+        // answer the presents, which tells the clients the previous buffer is free.
+        self.present_unshown = false;
+        for (w, n) in std::mem::take(&mut self.pending_present) {
+            self.scheme_write(Response::new(Ok(n), w))?;
+        }
         Ok(())
     }
 }

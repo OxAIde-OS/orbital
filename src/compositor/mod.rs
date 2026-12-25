@@ -45,8 +45,18 @@ pub struct Compositor {
     _gpu_bufs: Vec<std::os::fd::OwnedFd>,
     gpu_cursor_changed: bool,
     gpu_frames: u64,
+    /// Frame timing (ms accumulated per 100 frames): drawing the scene vs show_fb, logged to /tmp/orbital-gpu.log.
+    gpu_ms: (f64, f64, f64, Option<std::time::Instant>),
     /// Which of the two screen buffers is on the display.
     gpu_front: usize,
+    /// Damage each of the two GPU buffers has not seen yet (it holds an older frame): a frame
+    /// redraws its own damage plus what its target buffer missed.
+    gpu_missed: [Option<Rect>; SCREEN_BUFS],
+    gpu_damage: bool,
+    mirror_last: Instant,
+    mirror_ms: f64,
+    mirror_show_ms: f64,
+    mirror_cost: f64,
     scale: u32,
     factored_scale: u32,
 
@@ -108,7 +118,14 @@ impl Compositor {
             _gpu_bufs: Vec::new(),
             gpu_cursor_changed: true,
             gpu_frames: 0,
+            gpu_ms: (0.0, 0.0, 0.0, None),
             gpu_front: 0,
+            gpu_missed: [None; SCREEN_BUFS],
+            gpu_damage: true,
+            mirror_last: Instant::now(),
+            mirror_ms: 0.0,
+            mirror_show_ms: 0.0,
+            mirror_cost: 0.0,
             scale,
             factored_scale,
 
@@ -207,6 +224,7 @@ impl Compositor {
         self.gpu_fbs = fbs;
         self._gpu_bufs = bufs;
         self.gpu_front = 1;
+        self.gpu_missed = [Some(screen); SCREEN_BUFS];
         self.gpu_cursor_changed = true;
         self.redraws = vec![screen];
     }
@@ -233,6 +251,21 @@ impl Compositor {
 
     pub fn gpu_active(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    /// Import a client's dma-buf for window `win` (B2). Errors when there is no GPU compositor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_dmabuf(&mut self, win: usize, slot: usize, fd: std::os::fd::RawFd, w: u32, h: u32, fourcc: u32, stride: u32, offset: u32, modifier: u64) -> Result<(), String> {
+        match self.gpu.as_mut() {
+            Some(gpu) => gpu.attach_dmabuf(win, slot, fd, w, h, fourcc, stride, offset, modifier),
+            None => Err("no GPU compositor".into()),
+        }
+    }
+
+    pub fn drop_dmabufs(&mut self, win: usize) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.drop_dmabufs(win);
+        }
     }
 
     /// A window is gone: free its GPU textures.
@@ -263,6 +296,22 @@ impl Compositor {
         let Some(gpu) = self.gpu.as_mut() else { return };
         // Draw into the hidden buffer.
         let back = (self.gpu_front + 1) % SCREEN_BUFS;
+        let t_start = std::time::Instant::now();
+        if let Some(prev) = self.gpu_ms.3 {
+            self.gpu_ms.2 += t_start.duration_since(prev).as_secs_f64() * 1000.0;
+        }
+        // Damage-limited frame: only this frame's damage plus what the target buffer missed.
+        if self.gpu_frames % 60 == 0 {
+            self.gpu_damage = !std::path::Path::new("/tmp/orbital-nodamage").exists();
+        }
+        let local = Rect::new(total.left() - origin.0, total.top() - origin.1, total.width() as u32, total.height() as u32);
+        let mut dmg = self.gpu_missed[back].map_or(local, |m| m.container(&local));
+        let (sw, sh) = (screen.width() as i32, screen.height() as i32);
+        let (x0, y0) = (dmg.left().max(0), dmg.top().max(0));
+        let (x1, y1) = (dmg.right().min(sw), dmg.bottom().min(sh));
+        dmg = Rect::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
+        let full = !self.gpu_damage || (dmg.width() as i32 >= sw && dmg.height() as i32 >= sh);
+        gpu.scissor = if full || dmg.is_empty() { None } else { Some((dmg.left(), dmg.top(), dmg.width() as i32, dmg.height() as i32)) };
         gpu.begin(back, background);
         draw(gpu, origin);
         if !self.hw_cursor {
@@ -276,6 +325,11 @@ impl Compositor {
             );
         }
         gpu.end();
+        gpu.scissor = None;
+        // The buffer just drawn is current; the others missed this frame's damage.
+        for (i, m) in self.gpu_missed.iter_mut().enumerate() {
+            *m = if i == back { None } else { Some(m.map_or(local, |m| m.container(&local))) };
+        }
         if let Some(st) = self.stream.as_mut() {
             if st.due() {
                 let (w, h) = (screen.width(), screen.height());
@@ -296,13 +350,39 @@ impl Compositor {
         } else {
             None
         };
+        let t_drawn = std::time::Instant::now();
         let shown = self.displays.displays[0].show_fb(&self.displays.display_handle, self.gpu_fbs[back]);
         if shown.is_ok() {
             self.gpu_front = back;
         }
+        let t_shown = std::time::Instant::now();
+        self.gpu_ms.0 += t_drawn.duration_since(t_start).as_secs_f64() * 1000.0;
+        self.gpu_ms.1 += t_shown.duration_since(t_drawn).as_secs_f64() * 1000.0;
+        self.gpu_ms.3 = Some(t_shown);
+        if n % 100 == 0 {
+            let (d, f, g, _) = self.gpu_ms;
+            crate::core::orbital_file(
+                "/tmp/orbital-gpu.log",
+                &format!("frame timing, last 100 frames avg: draw {:.1} ms, show_fb {:.1} ms, mirrors {:.1} ms (of which show {:.1}), idle between frames {:.1} ms", d / 100.0, f / 100.0, self.mirror_ms / 100.0, self.mirror_show_ms / 100.0, (g - self.mirror_ms).max(0.0) / 100.0),
+            );
+            self.gpu_ms = (0.0, 0.0, 0.0, self.gpu_ms.3);
+            self.mirror_ms = 0.0;
+            self.mirror_show_ms = 0.0;
+        }
         // The mirrors: the same scene with a software cursor, scaled to fit, or (crop mode)
         // a 1:1 window onto it that follows the latest damage.
-        if !self.mirrors.is_empty() {
+        // Mirrors are secondary displays that redraw the whole scene: at most every 33 ms, and a tiny
+        // follow-up frame brings them up to date when a frame was skipped.
+        // A mirror frame costs ~25 ms (draw + a blocking flip on its own display): spend at most ~40% of
+        // the time on it, so the primary display keeps its frame rate.
+        let mirror_due = !self.gpu_damage || self.mirror_last.elapsed().as_secs_f64() * 1000.0 >= (2.5 * self.mirror_cost).max(33.0);
+        let mut mshow_ms = 0.0f64;
+        if !self.mirrors.is_empty() && !mirror_due {
+            self.redraws.push(Rect::new(0, 0, 1, 1));
+        }
+        let t_mirror = Instant::now();
+        if !self.mirrors.is_empty() && mirror_due {
+            self.mirror_last = t_mirror;
             let (sw, sh) = (screen.width(), screen.height());
             let handle = &self.displays.display_handle;
             let cursor_rect = self.cursor_rect();
@@ -347,7 +427,9 @@ impl Compositor {
                     gpu.fill(&r, red);
                 }
                 gpu.end();
+                let t_show = Instant::now();
                 let shown = m.out.show(handle, m.crtc, fb);
+                mshow_ms += t_show.elapsed().as_secs_f64() * 1000.0;
                 m.frames += 1;
                 if m.frames <= 3 || m.frames % 200 == 0 {
                     gnote!("mirror frame {}: out {} fb {:?} {}x{} crop {} -> {:?}", m.frames, idx, fb, sw, sh, crop, shown.as_ref().map(|_| ()));
@@ -358,6 +440,12 @@ impl Compositor {
                     m.front = mback;
                 }
             }
+        }
+        if !self.mirrors.is_empty() && mirror_due {
+            let cost = t_mirror.elapsed().as_secs_f64() * 1000.0;
+            self.mirror_ms += cost;
+            self.mirror_show_ms += mshow_ms;
+            self.mirror_cost = cost;
         }
         if let Some((drawn, (centre, err), (corner, _))) = probe {
             info!(

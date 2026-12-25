@@ -96,6 +96,9 @@ pub struct Window {
     /// GPU compositing: what changed in the image since it was last
     /// uploaded (image coordinates), and the cached title bar.
     gpu_dirty: Option<Rect>,
+    /// B2: the dma-buf slot the client presented last (None: the window shows its shared image).
+    pub dmabuf: Option<usize>,
+    pub dmabuf_alpha: bool,
     gpu_chrome: Image,
     gpu_chrome_key: Option<(bool, String, u32, u32)>,
 
@@ -142,6 +145,8 @@ impl Window {
             maps: 0,
             retired_images: Vec::new(),
             gpu_dirty: Some(Rect::new(0, 0, w, h)),
+            dmabuf: None,
+            dmabuf_alpha: false,
             gpu_chrome: Image::new(0, 0),
             gpu_chrome_key: None,
             config,
@@ -422,6 +427,12 @@ impl Window {
                 &Rect::new(self.x - ox, self.y + ih as i32 - oy, min(iw, self.w), self.h - ih),
                 Color::BLACK,
             );
+        }
+        if let Some(slot) = self.dmabuf {
+            let opaque = !(self.transparent || self.dmabuf_alpha);
+            if gpu.window_dmabuf(id.0, slot, &Rect::new(self.x - ox, self.y - oy, iw, ih), opaque) {
+                return;
+            }
         }
         let (src, opaque) = if self.transparent {
             (self.image_shadow.data(), false)

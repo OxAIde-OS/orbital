@@ -9,7 +9,7 @@ use log::{error, info, warn};
 use orbclient::image::Image;
 use orbclient::rect::{Rect, RectEdge};
 use orbclient::*;
-use syscall::error::{EBADF, Error, Result};
+use syscall::error::{EBADF, EINVAL, Error, Result};
 
 use crate::compositor::{Compositor, SCALE_BASELINE};
 use crate::config::Config;
@@ -501,6 +501,44 @@ impl OrbitalScheme {
             self.compositor.schedule(rect);
         }
         Ok(())
+    }
+
+    /// B2: import a client dma-buf into window `id`'s slot `slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_window_dmabuf_attach(&mut self, id: WindowId, slot: usize, fd: std::os::fd::RawFd, w: u32, h: u32, fourcc: u32, stride: u32, offset: u32, modifier: u64) -> Result<()> {
+        if !self.windows.contains_key(&id) {
+            return Err(Error::new(EBADF));
+        }
+        self.compositor
+            .attach_dmabuf(id.0, slot, fd, w, h, fourcc, stride, offset, modifier)
+            .map_err(|e| {
+                warn!("window dma-buf attach: {e}");
+                Error::new(EINVAL)
+            })
+    }
+
+    /// B2: the client finished a frame in `slot`: show it from now on.
+    pub fn handle_window_dmabuf_present(&mut self, id: WindowId, slot: usize, alpha: bool) -> Result<()> {
+        let window = self.windows.get_mut(&id).ok_or(Error::new(EBADF))?;
+        window.dmabuf = Some(slot);
+        window.dmabuf_alpha = alpha;
+        let rect = window.rect();
+        self.compositor.schedule(rect);
+        Ok(())
+    }
+
+    /// B2: the client stops using dma-bufs (or re-attaches after a resize).
+    pub fn handle_window_dmabuf_reset(&mut self, id: WindowId) -> Result<()> {
+        let window = self.windows.get_mut(&id).ok_or(Error::new(EBADF))?;
+        window.dmabuf = None;
+        let rect = window.rect();
+        self.compositor.drop_dmabufs(id.0);
+        self.compositor.schedule(rect);
+        Ok(())
+    }
+
+    pub fn gpu_active(&self) -> bool {
+        self.compositor.gpu_active()
     }
 
     /// Called when a window should be closed
