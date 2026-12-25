@@ -5,7 +5,7 @@ use std::{cmp, io};
 
 use drm::control::{Device as _, framebuffer};
 use graphics_ipc::DrmHandle;
-use log::{error, info};
+use log::{debug, error, info};
 use orbclient::rect::Rect;
 use orbclient::{Color, image::Image};
 
@@ -351,6 +351,22 @@ impl Compositor {
             None
         };
         let t_drawn = std::time::Instant::now();
+        // Tell the driver which rows of this buffer the GPU wrote since it was last shown (only they
+        // need flushing to memory before scanout); without the hint it flushes all of it.
+        {
+            use drm::control::{ClipRect, Device as _};
+            let (x1, y1, x2, y2) = if full {
+                (0, 0, sw, sh)
+            } else {
+                (dmg.left(), dmg.top(), dmg.right(), dmg.bottom())
+            };
+            if let Err(err) = self.displays.display_handle.dirty_framebuffer(
+                self.gpu_fbs[back],
+                &[ClipRect::new(x1.max(0) as u16, y1.max(0) as u16, x2.max(0) as u16, y2.max(0) as u16)],
+            ) {
+                debug!("dirty hint for the GPU frame: {err}");
+            }
+        }
         let shown = self.displays.displays[0].show_fb(&self.displays.display_handle, self.gpu_fbs[back]);
         if shown.is_ok() {
             self.gpu_front = back;
